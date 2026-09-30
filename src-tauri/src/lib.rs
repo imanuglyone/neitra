@@ -338,5 +338,5 @@ pub fn run() {
             engine_request
         ])
         .run(tauri::generate_context!())
-        .expect("Не удалось запустить Маску Next");
+        .expect("Не удалось запустить Нейтру");
 }
