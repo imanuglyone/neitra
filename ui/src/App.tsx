@@ -1,0 +1,306 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import {
+  AlertCircle, ArrowLeft, ArrowRight, Check, CheckCircle2, ChevronDown, ChevronRight,
+  CircleHelp, Clock3, FileCheck2, FilePlus2, FileText, FolderOpen, Info, ListFilter,
+  LockKeyhole, Moon, Plus, Search, Settings2, ShieldCheck, Sun, Trash2, UploadCloud, X,
+} from 'lucide-react'
+import { categoryNames, type AnalyzeResult, type Decision, type FileEntry, type Finding } from './types'
+import { chooseFiles, chooseOutputDirectory, demoAnalyze, desktop, engineRequest, readPreview } from './transport'
+
+type Page = 'work' | 'history' | 'settings' | 'help'
+type Filter = 'all' | 'possible' | 'certain' | 'unreviewed'
+type View = 'before' | 'after'
+type Theme = 'light' | 'dark'
+
+function errorText(error: unknown): string {
+  if (error && typeof error === 'object' && 'message' in error && typeof error.message === 'string') {
+    return error.message
+  }
+  return 'Операция не завершена. Повторите попытку.'
+}
+
+function engineError(response: { error: { code: string; message: string } }): string {
+  return `${response.error.message} · ${response.error.code}`
+}
+
+function fileName(path: string): string {
+  return path.split(/[\\/]/).pop() || 'Документ'
+}
+
+function sizeLabel(bytes?: number): string {
+  if (bytes === undefined) return ''
+  return bytes < 1024 ? `${bytes} Б` : bytes < 1024 * 1024 ? `${Math.round(bytes / 1024)} КБ` : `${(bytes / (1024 * 1024)).toFixed(1)} МБ`
+}
+
+function badgeCategory(category: Finding['category']) {
+  return categoryNames[category] ?? category
+}
+
+function DocumentText({ text, findings, decisions, view }: {
+  text: string; findings: Finding[]; decisions: Record<string, Decision>; view: View
+}) {
+  const chars = Array.from(text)
+  const elements: ReactNode[] = []
+  let cursor = 0
+  for (const finding of [...findings].sort((a, b) => a.start - b.start)) {
+    if (finding.start < cursor || finding.end > chars.length || finding.start < 0) continue
+    elements.push(chars.slice(cursor, finding.start).join(''))
+    const decision = decisions[finding.id]
+    const replacement = view === 'after' && decision === 'redact'
+    elements.push(
+      <mark
+        key={finding.id}
+        className={`text-mark ${decision === 'redact' ? 'mark-redact' : decision === 'keep' ? 'mark-keep' : 'mark-pending'}`}
+        title={`${badgeCategory(finding.category)} · ${decision === 'redact' ? 'скрыть' : decision === 'keep' ? 'оставить' : 'решение не принято'}`}
+      >{replacement ? '[СКРЫТО]' : chars.slice(finding.start, finding.end).join('')}</mark>,
+    )
+    cursor = finding.end
+  }
+  elements.push(chars.slice(cursor).join(''))
+  return <div className="document-text">{elements}</div>
+}
+
+function FindingCard({ finding, decision, onDecision }: {
+  finding: Finding; decision?: Decision; onDecision: (action: Decision) => void
+}) {
+  const index = finding.context.indexOf(finding.value)
+  const context = index >= 0 ? <>
+    {finding.context.slice(0, index)}<strong>{finding.value}</strong>{finding.context.slice(index + finding.value.length)}
+  </> : finding.context
+  return (
+    <article className={`finding-card ${decision ? 'is-reviewed' : ''}`}>
+      <div className="finding-top">
+        <span className={`confidence ${finding.confidence}`}>{finding.confidence === 'certain' ? 'Уверенная находка' : 'Возможно'}</span>
+        <span className="finding-type">{badgeCategory(finding.category)}</span>
+      </div>
+      <div className="finding-value">{finding.value}</div>
+      <p className="finding-context">…{context}…</p>
+      <div className="finding-meta">Текст документа · символы {finding.start + 1}–{finding.end}</div>
+      <div className="decision-row" role="group" aria-label={`Решение: ${finding.value}`}>
+        <button type="button" className={decision === 'redact' ? 'decision selected-redact' : 'decision'} onClick={() => onDecision('redact')} aria-pressed={decision === 'redact'}>
+          <LockKeyhole size={14} /> Скрыть
+        </button>
+        <button type="button" className={decision === 'keep' ? 'decision selected-keep' : 'decision'} onClick={() => onDecision('keep')} aria-pressed={decision === 'keep'}>
+          <Check size={15} /> Оставить
+        </button>
+      </div>
+    </article>
+  )
+}
+
+export default function App() {
+  const [theme, setTheme] = useState<Theme>(() => (localStorage.getItem('neitra.theme') === 'dark' ? 'dark' : 'light'))
+  const [page, setPage] = useState<Page>('work')
+  const [items, setItems] = useState<FileEntry[]>([])
+  const [selected, setSelected] = useState<string | null>(null)
+  const [filter, setFilter] = useState<Filter>('all')
+  const [view, setView] = useState<View>('before')
+  const [dragging, setDragging] = useState(false)
+  const [queueTick, setQueueTick] = useState(0)
+  const [globalError, setGlobalError] = useState('')
+  const input = useRef<HTMLInputElement>(null)
+  const processing = useRef(new Set<string>())
+  const seq = useRef(0)
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme
+    localStorage.setItem('neitra.theme', theme)
+  }, [theme])
+
+  const addPaths = useCallback((paths: string[]) => {
+    if (!paths.length) return
+    const created = paths.map(path => ({
+      key: `native-${++seq.current}`,
+      name: fileName(path), path, status: 'queued' as const, decisions: {},
+    }))
+    setItems(old => [...old, ...created])
+    setSelected(old => old ?? created[0].key)
+    setPage('work')
+    setGlobalError('')
+  }, [])
+
+  const addBrowserFiles = useCallback((files: FileList | File[]) => {
+    const created = Array.from(files).map(source => ({
+      key: `browser-${++seq.current}`,
+      name: source.name, path: source.name, size: source.size, source,
+      status: 'queued' as const, decisions: {},
+    }))
+    if (!created.length) return
+    setItems(old => [...old, ...created])
+    setSelected(old => old ?? created[0].key)
+    setPage('work')
+    setGlobalError('')
+  }, [])
+
+  const addFiles = async () => {
+    if (!desktop) { input.current?.click(); return }
+    try { addPaths(await chooseFiles()) } catch { setGlobalError('Не удалось открыть системный диалог выбора файлов.') }
+  }
+
+  const updateItem = useCallback((key: string, change: Partial<FileEntry>) => {
+    setItems(old => old.map(item => item.key === key ? { ...item, ...change } : item))
+  }, [])
+
+  useEffect(() => {
+    const next = items.find(item => item.status === 'queued' && !processing.current.has(item.key))
+    if (!next || processing.current.size) return
+    processing.current.add(next.key)
+    updateItem(next.key, { status: 'analyzing' })
+    void (async () => {
+      if (!/\.txt$/i.test(next.name)) {
+        updateItem(next.key, { status: 'unsupported', error: 'В этой версии доступен только текстовый файл .txt в кодировке UTF-8.' })
+        return
+      }
+      if (!desktop) {
+        if (!next.source) throw new Error('Файл недоступен')
+        const bytes = new Uint8Array(await next.source.arrayBuffer())
+        const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes).replace(/^\uFEFF/, '')
+        updateItem(next.key, { result: demoAnalyze(text), preview: text, status: 'ready' })
+        return
+      }
+      const response = await engineRequest({ v: 1, op: 'analyze', path: next.path })
+      if (!response.ok) {
+        updateItem(next.key, { status: 'error', error: engineError(response) })
+        return
+      }
+      if (!('document' in response) || response.document.coverage !== 'complete') {
+        updateItem(next.key, { status: 'error', error: 'Неполный результат анализа. Экспорт заблокирован.' })
+        return
+      }
+      const result = response as AnalyzeResult
+      updateItem(next.key, { status: 'ready', result, size: result.document.size })
+      try {
+        updateItem(next.key, { preview: await readPreview(next.path) })
+      } catch {
+        updateItem(next.key, { previewError: 'Предпросмотр недоступен или файл больше 1 МБ. Находки можно проверить по фрагментам справа.' })
+      }
+    })().catch(error => {
+      updateItem(next.key, { status: 'error', error: desktop ? 'Не удалось обработать файл. Проверьте, что это UTF-8 TXT, и повторите попытку.' : `Не удалось прочитать файл: ${errorText(error)}` })
+    }).finally(() => { processing.current.delete(next.key); setQueueTick(value => value + 1) })
+  }, [items, updateItem, queueTick])
+
+  const active = items.find(item => item.key === selected) ?? items[0]
+  const findings = active?.result?.findings ?? []
+  const unreviewed = findings.filter(finding => !active?.decisions[finding.id]).length
+  const showFindings = useMemo(() => findings.filter(finding =>
+    filter === 'all' || (filter === 'unreviewed' ? !active?.decisions[finding.id] : finding.confidence === filter),
+  ), [findings, filter, active?.decisions])
+  const completed = items.filter(item => item.status === 'ready' || item.status === 'exported').length
+  const pending = items.filter(item => item.status === 'queued' || item.status === 'analyzing').length
+
+  const decide = (id: string, action: Decision) => {
+    if (!active || active.status !== 'ready') return
+    updateItem(active.key, { decisions: { ...active.decisions, [id]: action } })
+  }
+
+  const exportFile = async () => {
+    if (!active || active.status !== 'ready' || !active.result || unreviewed || !desktop) return
+    setGlobalError('')
+    let outputDir: string | null
+    try { outputDir = await chooseOutputDirectory() } catch { setGlobalError('Не удалось выбрать папку для результата.'); return }
+    if (!outputDir) return
+    updateItem(active.key, { status: 'exporting' })
+    try {
+      const response = await engineRequest({
+        v: 1, op: 'export', path: active.path, source_sha256: active.result.document.sha256,
+        output_dir: outputDir,
+        decisions: active.result.findings.map(finding => ({ id: finding.id, action: active.decisions[finding.id] })),
+      })
+      if (!response.ok) { updateItem(active.key, { status: 'ready', error: engineError(response) }); return }
+      if (!('output' in response) || response.output.check !== 'passed') {
+        updateItem(active.key, { status: 'ready', error: 'Проверка результата не завершена. Файл нельзя считать готовым.' })
+        return
+      }
+      updateItem(active.key, { status: 'exported', exportResult: response, error: undefined })
+    } catch {
+      updateItem(active.key, { status: 'ready', error: 'Не удалось завершить экспорт. Исходный документ не менялся.' })
+    }
+  }
+
+  return (
+    <div className="app-shell" onDragOver={event => { if (!desktop) { event.preventDefault(); setDragging(true) } }}
+      onDragLeave={event => { if (!desktop && !event.currentTarget.contains(event.relatedTarget as Node)) setDragging(false) }}
+      onDrop={event => { if (!desktop) { event.preventDefault(); setDragging(false); addBrowserFiles(event.dataTransfer.files) } }}>
+      <input ref={input} type="file" accept=".txt,text/plain" multiple hidden onChange={event => { if (event.target.files) addBrowserFiles(event.target.files); event.target.value = '' }} />
+      <aside className="sidebar">
+        <div className="brand"><span className="brand-logo"><ShieldCheck size={23} strokeWidth={2.1} /></span><span><strong>Нейтра</strong><small>Документы под контролем</small></span></div>
+        <div className="nav-group-label">РАБОЧЕЕ ПРОСТРАНСТВО</div>
+        <nav aria-label="Основная навигация" className="navigation">
+          <button className={page === 'work' ? 'nav-item active' : 'nav-item'} onClick={() => setPage('work')}><FileText size={18} /> Обработка <ChevronRight className="nav-chevron" size={15} /></button>
+          <button className={page === 'history' ? 'nav-item active' : 'nav-item'} onClick={() => setPage('history')}><Clock3 size={18} /> Сеанс <span className="nav-count">{items.length}</span></button>
+          <button className={page === 'settings' ? 'nav-item active' : 'nav-item'} onClick={() => setPage('settings')}><Settings2 size={18} /> Настройки</button>
+          <button className={page === 'help' ? 'nav-item active' : 'nav-item'} onClick={() => setPage('help')}><CircleHelp size={18} /> О программе</button>
+        </nav>
+        <div className="sidebar-spacer" />
+        <div className="sidebar-note"><span className="note-icon"><LockKeyhole size={17} /></span><strong>Локальная обработка</strong><p>Этот срез работает с TXT UTF-8. Отправка содержимого документа в сеть не предусмотрена.</p></div>
+        <div className="sidebar-bottom"><span>Версия интерфейса 0.1</span><span className="sidebar-dot" /> <span>{desktop ? 'Настольная версия' : 'Демо интерфейса'}</span></div>
+      </aside>
+
+      <main className="workspace">
+        <header className="topbar">
+          <div className="breadcrumb"><span>Рабочее пространство</span><ChevronRight size={15} /><strong>{page === 'work' ? 'Обработка' : page === 'history' ? 'Сеанс' : page === 'settings' ? 'Настройки' : 'О программе'}</strong></div>
+          <button className="theme-control" type="button" onClick={() => setTheme(theme === 'light' ? 'dark' : 'light')} aria-label={theme === 'light' ? 'Включить тёмную тему' : 'Включить светлую тему'} title={theme === 'light' ? 'Тёмная тема' : 'Светлая тема'}>{theme === 'light' ? <Moon size={18} /> : <Sun size={18} />}</button>
+        </header>
+
+        {globalError && <div role="alert" className="global-error"><AlertCircle size={17} />{globalError}<button onClick={() => setGlobalError('')} aria-label="Закрыть сообщение"><X size={16} /></button></div>}
+
+        {page === 'work' && <div className="work-content">
+          <div className="page-heading"><div><span className="eyebrow">РАБОТА С ДОКУМЕНТАМИ</span><h1>Обезличивание файлов</h1><p>Добавьте файлы, проверьте каждую находку и сохраните проверенный результат.</p></div><button className="button-primary heading-add" onClick={addFiles}><Plus size={18} /> Добавить файлы</button></div>
+
+          {items.length === 0 ? <div className="empty-stage">
+            <div className={`drop-area ${dragging ? 'drop-active' : ''}`}>
+              <div className="drop-icon"><UploadCloud size={31} strokeWidth={1.8} /></div>
+              <h2>Начните с документа</h2><p>{desktop ? 'Выберите TXT-файл на компьютере.' : 'Перетащите TXT-файл сюда или выберите его на компьютере.'}</p>
+              <button className="button-primary" onClick={addFiles}><FolderOpen size={18} /> Выбрать файлы</button>
+              <span className="drop-format">TXT · UTF-8 · до 10 МБ на файл</span>
+            </div>
+            <div className="steps-row"><div><span>01</span><strong>Добавьте</strong><p>Один файл или несколько</p></div><div><span>02</span><strong>Проверьте</strong><p>Находки в коротком контексте</p></div><div><span>03</span><strong>Сохраните</strong><p>После проверки результата</p></div></div>
+          </div> : <>
+            <div className="queue-toolbar"><div><strong>Файлы в сеансе</strong><span>{completed} из {items.length} обработано{pending ? ` · ${pending} в очереди` : ''}</span></div><button className="button-quiet" onClick={addFiles}><Plus size={16} /> Добавить</button></div>
+            <div className="file-strip" aria-label="Файлы сеанса">
+              {items.map(item => <button key={item.key} type="button" className={`file-chip ${active?.key === item.key ? 'selected' : ''}`} onClick={() => { setSelected(item.key); setFilter('all'); setView('before') }}>
+                <FileText size={17} /><span className="file-chip-name">{item.name}</span>
+                <span className={`status-dot ${item.status}`} aria-label={item.status} />
+              </button>)}
+            </div>
+
+            {active && <div className="document-panel">
+              <div className="doc-toolbar"><div className="doc-icon"><FileText size={23} /></div><div className="doc-title"><strong title={active.name}>{active.name}</strong><span>{sizeLabel(active.size)}{active.size ? ' · ' : ''}{active.status === 'analyzing' ? 'Анализ…' : active.status === 'queued' ? 'Ожидает обработки' : active.status === 'unsupported' ? 'Формат не поддерживается' : active.status === 'error' ? 'Ошибка обработки' : active.status === 'exporting' ? 'Экспорт и проверка…' : active.status === 'exported' ? 'Результат создан' : `${findings.length} находок · ${unreviewed} без решения`}</span></div>
+                <button className="icon-button remove-button" aria-label={`Убрать ${active.name} из сеанса`} title="Убрать из сеанса" onClick={() => { setItems(old => old.filter(item => item.key !== active.key)); setSelected(null) }}><Trash2 size={17} /></button>
+              </div>
+              {(active.status === 'queued' || active.status === 'analyzing') && <div className="processing-state" role="status"><div className="spinner" /><strong>{active.status === 'queued' ? 'Ожидание очереди' : 'Ищем находки в документе'}</strong><p>Обработка выполняется локально.</p></div>}
+              {(active.status === 'unsupported' || active.status === 'error') && <div className="problem-state" role="alert"><AlertCircle size={24} /><strong>{active.status === 'unsupported' ? 'Профиль файла пока не поддерживается' : 'Не удалось обработать файл'}</strong><p>{active.error}</p><button className="button-secondary" onClick={addFiles}>Выбрать другой файл</button></div>}
+              {(active.status === 'ready' || active.status === 'exporting' || active.status === 'exported') && <>
+                <div className="summary-band"><span className="summary-icon"><Search size={19} /></span><div><small>ОБНАРУЖЕНО</small><strong>{findings.length} {findings.length === 1 ? 'находка' : 'находок'}</strong></div><span className="summary-divider" /><div><small>НУЖНО РЕШЕНИЕ</small><strong>{unreviewed}</strong></div><span className="summary-tag">TXT · полный охват профиля</span></div>
+                <div className="preview-heading"><div><strong>Предпросмотр</strong><span>Подсветка помогает проверить находки и не заменяет проверку выходного файла.</span></div><div className="segmented"><button className={view === 'before' ? 'selected' : ''} onClick={() => setView('before')}>До</button><button className={view === 'after' ? 'selected' : ''} onClick={() => setView('after')}>После</button></div></div>
+                <div className="paper-wrap"><div className="paper-label"><FileText size={14} /> Текст документа <span>{view === 'after' ? 'Предполагаемые замены' : 'Оригинал'}</span></div>
+                  {active.preview !== undefined ? <DocumentText text={active.preview} findings={findings} decisions={active.decisions} view={view} /> : <div className="preview-unavailable"><Info size={20} />{active.previewError ?? 'Загружаем предпросмотр…'}</div>}
+                </div>
+                {active.error && <div role="alert" className="inline-error"><AlertCircle size={17} />{active.error}</div>}
+                {active.status === 'exported' && active.exportResult && <div className="export-success" role="status"><CheckCircle2 size={21} /><div><strong>Экспорт завершён; проверка профиля пройдена</strong><p>{active.exportResult.output.path}</p><small>Скрыто: {active.exportResult.output.redacted} · Оставлено: {active.exportResult.output.kept} · Находок в результате: {active.exportResult.output.residual_findings}. Это не гарантия отсутствия всех чувствительных данных.</small></div></div>}
+                <div className="doc-actions"><div className="decision-progress"><span className="progress-track"><span style={{ width: `${findings.length ? ((findings.length - unreviewed) / findings.length) * 100 : 100}%` }} /></span><small>Решения: {findings.length - unreviewed} / {findings.length}</small></div>
+                  <button className="button-primary" disabled={active.status !== 'ready' || unreviewed > 0 || !desktop} onClick={exportFile}>{active.status === 'exporting' ? 'Проверка результата…' : active.status === 'exported' ? 'Результат сохранён' : !desktop ? 'Экспорт в настольной версии' : 'Выбрать папку и экспортировать'}<ArrowRight size={17} /></button>
+                </div>
+              </>}
+            </div>}
+          </>}
+          {!desktop && <div className="demo-notice"><Info size={16} /> Демо интерфейса: находки показаны примерным шаблоном, сохранение отключено. Для работы с документами запустите настольное приложение.</div>}
+        </div>}
+
+        {page === 'history' && <div className="secondary-page"><span className="eyebrow">ТЕКУЩИЙ СЕАНС</span><h1>Файлы и результаты</h1><p>Здесь видны только файлы, добавленные с момента запуска. Содержимое документов в истории интерфейса не записывается.</p>{items.length ? <div className="session-list">{items.map(item => <button key={item.key} onClick={() => { setSelected(item.key); setPage('work') }}><FileText size={19} /><span><strong>{item.name}</strong><small>{item.status === 'exported' ? 'Экспортирован' : item.status === 'ready' ? 'Ожидает проверки' : item.status === 'error' || item.status === 'unsupported' ? 'Требует внимания' : 'Обработка'}</small></span><ChevronRight size={18} /></button>)}</div> : <div className="secondary-empty"><Clock3 size={28} /><strong>В этом сеансе файлов пока нет</strong><button className="button-secondary" onClick={() => setPage('work')}>Перейти к обработке <ArrowRight size={16} /></button></div>}</div>}
+        {page === 'settings' && <div className="secondary-page"><span className="eyebrow">ПРЕДПОЧТЕНИЯ</span><h1>Настройки</h1><p>Параметры интерфейса для этого устройства.</p><section className="settings-card"><div><strong>Тема оформления</strong><span>Переключайте вручную в любое время.</span></div><button className="button-secondary" onClick={() => setTheme(theme === 'light' ? 'dark' : 'light')}>{theme === 'light' ? <Sun size={17} /> : <Moon size={17} />}{theme === 'light' ? 'Светлая' : 'Тёмная'}<ChevronDown size={16} /></button></section><section className="settings-card"><div><strong>Профиль обработки</strong><span>В первом срезе принимаются только TXT-файлы UTF-8. Выбор дополнительных форматов появится после их проверки.</span></div><span className="settings-value">TXT UTF-8</span></section><p className="settings-footnote">Настройка темы хранится локально в браузерном хранилище интерфейса. Содержимое документов туда не записывается.</p></div>}
+        {page === 'help' && <div className="secondary-page"><span className="eyebrow">СПРАВКА</span><h1>Как проверить документ</h1><p>Для этой версии предусмотрен один проверяемый профиль: обычный текст UTF-8.</p><div className="help-grid"><section><FilePlus2 size={22} /><strong>1. Добавьте файлы</strong><p>Выберите несколько TXT-файлов{desktop ? '.' : ' или перетащите их в окно.'}</p></section><section><ListFilter size={22} /><strong>2. Решите по каждой находке</strong><p>Откройте короткий фрагмент, затем нажмите «Скрыть» или «Оставить».</p></section><section><FileCheck2 size={22} /><strong>3. Создайте результат</strong><p>Программа повторно откроет новый файл и проверит выбранные замены перед сообщением об успехе.</p></section></div><div className="help-note"><AlertCircle size={19} />Автоматический поиск может пропустить данные. Перед передачей результата другому получателю просмотрите его целиком.</div><button className="button-primary" onClick={() => setPage('work')}><ArrowLeft size={17} /> К обработке</button></div>}
+      </main>
+
+      {page === 'work' && <aside className="inspector" aria-label="Панель находок">
+        <div className="inspector-heading"><span className="inspector-icon"><ShieldCheck size={18} /></span><div><strong>Находки</strong><small>Проверка по документу</small></div><span className="inspector-count">{findings.length}</span></div>
+        {!active || !active.result ? <div className="inspector-empty"><div className="inspector-illustration"><Search size={30} strokeWidth={1.5} /></div><h2>Находки появятся здесь</h2><p>После добавления TXT-файла покажем короткие фрагменты с контекстом. Вы примете решение по каждому из них.</p><div className="inspector-separator" /><strong>В первом срезе</strong><div className="scope-row"><span className="scope-dot" /> Поиск адресов электронной почты и телефонов</div><div className="scope-row"><span className="scope-dot" /> Возможные совпадения для ручной проверки</div><div className="scope-row"><span className="scope-dot" /> Проверка созданного TXT-файла</div></div> : <>
+          <div className="inspector-summary"><div><strong>{findings.length - unreviewed}<span> / {findings.length}</span></strong><small>решений принято</small></div><div className="mini-track"><span style={{ width: `${findings.length ? ((findings.length - unreviewed) / findings.length) * 100 : 100}%` }} /></div></div>
+          <div className="filter-line" aria-label="Фильтр находок"><button className={filter === 'all' ? 'active' : ''} onClick={() => setFilter('all')}>Все</button><button className={filter === 'possible' ? 'active' : ''} onClick={() => setFilter('possible')}>Возможные</button><button className={filter === 'unreviewed' ? 'active' : ''} onClick={() => setFilter('unreviewed')}>Без решения</button></div>
+          <div className="findings-scroll">{showFindings.length ? showFindings.map(finding => <FindingCard key={finding.id} finding={finding} decision={active.decisions[finding.id]} onDecision={action => decide(finding.id, action)} />) : <div className="no-findings"><CheckCircle2 size={24} /><strong>{findings.length ? 'По фильтру ничего нет' : 'Совпадений не обнаружено'}</strong><p>{findings.length ? 'Выберите другой фильтр.' : 'Автоматический поиск не гарантирует отсутствие чувствительных данных. Просмотрите документ перед передачей.'}</p></div>}</div>
+          <div className="inspector-foot"><Info size={16} /><span>«Уверенно» означает оценку детектора, а не гарантированную правильность. Решение требуется для всех находок.</span></div>
+        </>}
+      </aside>}
+    </div>
+  )
+}

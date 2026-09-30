@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "neitra-engine"
+version = "0.1.0"
+description = "Local document de-identification engine, TXT profile v1"
+requires-python = ">=3.12"
+
+[project.scripts]
+neitra-sidecar = "neitra_engine.sidecar:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

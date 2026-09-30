@@ -1,0 +1,64 @@
+import { invoke } from '@tauri-apps/api/core'
+import type { AnalyzeResult, EngineResponse, Finding } from './types'
+
+declare global {
+  interface Window {
+    __TAURI_INTERNALS__?: unknown
+  }
+}
+
+export const desktop = typeof window !== 'undefined' && !!window.__TAURI_INTERNALS__
+
+export const chooseFiles = async (): Promise<string[]> => {
+  if (!desktop) return []
+  return (await invoke<string[] | null>('select_files')) ?? []
+}
+
+export const chooseOutputDirectory = async (): Promise<string | null> => {
+  if (!desktop) return null
+  return invoke<string | null>('select_output_dir')
+}
+
+export const readPreview = async (path: string): Promise<string> => {
+  const response = await invoke<{ text: string }>('read_preview', { path })
+  return response.text
+}
+
+export const engineRequest = async (request: Record<string, unknown>): Promise<EngineResponse> =>
+  invoke<EngineResponse>('engine_request', { request })
+
+/** Browser-only interface preview; this is not the document engine or an export verifier. */
+export function demoAnalyze(text: string): AnalyzeResult {
+  const matches: Array<{ category: Finding['category']; regex: RegExp; confidence: Finding['confidence'] }> = [
+    { category: 'email', regex: /[\w.+-]+@[\w.-]+\.[A-Za-zА-Яа-я]{2,}/gu, confidence: 'certain' },
+    { category: 'phone', regex: /(?:\+7|8)[\s()\-]*\d{3}[\s()\-]*\d{3}[\s\-]*\d{2}[\s\-]*\d{2}/gu, confidence: 'possible' },
+  ]
+  const findings: Finding[] = []
+  for (const { category, regex, confidence } of matches) {
+    for (const found of text.matchAll(regex)) {
+      const index = found.index ?? 0
+      const start = Array.from(text.slice(0, index)).length
+      const end = start + Array.from(found[0]).length
+      const codepoints = Array.from(text)
+      findings.push({
+        id: `demo-${category}-${start}`,
+        category,
+        start,
+        end,
+        value: found[0],
+        context: codepoints.slice(Math.max(0, start - 42), Math.min(codepoints.length, end + 42)).join(''),
+        confidence,
+        origin: 'visible_text',
+        reason: 'demo_pattern',
+      })
+    }
+  }
+  findings.sort((a, b) => a.start - b.start)
+  return {
+    v: 1,
+    ok: true,
+    document: { sha256: 'demo-only', size: new TextEncoder().encode(text).byteLength, profile: 'txt.utf8.v1', coverage: 'complete' },
+    findings,
+    uninspected: [],
+  }
+}
