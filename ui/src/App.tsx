@@ -11,6 +11,7 @@ type Page = 'work' | 'history' | 'settings' | 'help'
 type Filter = 'all' | 'possible' | 'certain' | 'unreviewed'
 type View = 'before' | 'after'
 type Theme = 'light' | 'dark'
+const PREVIEW_LIMIT = 1024 * 1024
 
 function errorText(error: unknown): string {
   if (error && typeof error === 'object' && 'message' in error && typeof error.message === 'string') {
@@ -168,11 +169,20 @@ export default function App() {
         return
       }
       const result = response as AnalyzeResult
-      updateItem(next.key, { status: 'ready', result, size: result.document.size })
+      if (result.document.size > PREVIEW_LIMIT) {
+        updateItem(next.key, { status: 'ready', result, size: result.document.size,
+          previewError: 'Файл больше 1 МБ. Проверьте находки по фрагментам и просмотрите результат перед передачей.' })
+        return
+      }
       try {
-        updateItem(next.key, { preview: await readPreview(next.path) })
+        const preview = await readPreview(next.path)
+        if (preview.sha256 !== result.document.sha256) {
+          updateItem(next.key, { status: 'error', error: 'Файл изменился во время анализа. Добавьте его заново.' })
+          return
+        }
+        updateItem(next.key, { status: 'ready', result, size: result.document.size, preview: preview.text })
       } catch {
-        updateItem(next.key, { previewError: 'Предпросмотр недоступен или файл больше 1 МБ. Находки можно проверить по фрагментам справа.' })
+        updateItem(next.key, { status: 'error', error: 'Не удалось проверить предпросмотр файла. Добавьте его заново.' })
       }
     })().catch(error => {
       updateItem(next.key, { status: 'error', error: desktop ? 'Не удалось обработать файл. Проверьте, что это UTF-8 TXT, и повторите попытку.' : `Не удалось прочитать файл: ${errorText(error)}` })

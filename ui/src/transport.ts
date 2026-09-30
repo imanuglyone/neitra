@@ -19,10 +19,8 @@ export const chooseOutputDirectory = async (): Promise<string | null> => {
   return invoke<string | null>('select_output_dir')
 }
 
-export const readPreview = async (path: string): Promise<string> => {
-  const response = await invoke<{ text: string }>('read_preview', { path })
-  return response.text
-}
+export const readPreview = async (path: string): Promise<{ text: string; sha256: string }> =>
+  invoke<{ text: string; sha256: string }>('read_preview', { path })
 
 export const engineRequest = async (request: Record<string, unknown>): Promise<EngineResponse> =>
   invoke<EngineResponse>('engine_request', { request })

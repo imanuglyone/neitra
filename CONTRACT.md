@@ -18,7 +18,7 @@ If two findings have the same original value and only one is redacted, the v0.1 
 
 ## Desktop bridge
 
-Tauri commands are `select_files` (native TXT file picker, returns absolute paths and records canonical authorization), `select_output_dir` (returns and authorizes a directory), `read_preview({path})` (only a selected UTF-8 TXT; at most 1 MiB; returns `{text}`), and `engine_request({request})` (forwards the framed v1 JSON and returns its JSON reply). The Rust host enforces that every analyze/export input path was selected in this session and every export destination was selected. Renderer-provided paths do not grant access merely by being present in a JSON object. Large TXT input up to 10 MiB is processed by the engine; preview above 1 MiB returns an explicit limit message, not a fabricated empty preview.
+Tauri commands are `select_files` (native TXT file picker, returns absolute paths and records canonical authorization), `select_output_dir` (returns and authorizes a directory), `read_preview({path})` (only a selected UTF-8 TXT; at most 1 MiB; returns `{text, sha256}` of the same bytes), and `engine_request({request})` (forwards the framed v1 JSON and returns its JSON reply). The Rust host enforces that every analyze/export input path was selected in this session and every export destination was selected. Renderer-provided paths do not grant access merely by being present in a JSON object. For files within the preview limit, UI enables review only when the preview hash matches the analysis hash. Large TXT input up to 10 MiB is processed by the engine; preview above 1 MiB returns an explicit limit message, not a fabricated empty preview. Export still rechecks the source hash.
 
 ## Boundaries and ownership
 

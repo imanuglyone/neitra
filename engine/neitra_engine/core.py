@@ -172,7 +172,7 @@ def _new_text(text: str, findings: list[dict[str, Any]], choices: dict[str, str]
     return "".join(pieces)
 
 
-def _atomic_new_file(directory: Path, raw: bytes) -> Path:
+def _verified_new_file(directory: Path, raw: bytes, selected_values: set[str]) -> tuple[Path, str, int]:
     fd = -1
     tmp_path: Path | None = None
     final: Path | None = None
@@ -184,8 +184,18 @@ def _atomic_new_file(directory: Path, raw: bytes) -> Path:
             output.write(raw)
             output.flush()
             os.fsync(output.fileno())
+        # Verify the complete staged file before it gets a visible result name.
+        staged = tmp_path.read_bytes()
+        if staged != raw:
+            _fail("VERIFY_FAILED", "Проверка записанного результата не пройдена.")
+        decoded = staged.decode("utf-8", errors="strict")
+        if any(value in decoded for value in selected_values):
+            _fail("RESIDUAL_SELECTED_VALUE", "Выбранное для скрытия значение осталось в результате.")
+        digest = hashlib.sha256(staged).hexdigest()
+        residual_count = len(_findings(decoded, digest))
         # Hard-linking a complete temporary file publishes a new name atomically
-        # and never overwrites an existing name, including under a race.
+        # and never overwrites an existing name, including under a race. The
+        # published name points to the same verified file on this filesystem.
         for _ in range(4):
             candidate = directory / f"neitra-{uuid.uuid4().hex}.txt"
             try:
@@ -196,14 +206,29 @@ def _atomic_new_file(directory: Path, raw: bytes) -> Path:
             break
         if final is None:
             _fail("WRITE_FAILED", "Не удалось создать уникальное имя результата.")
-        return final
-    except OSError as exc:
-        raise EngineError("WRITE_FAILED", "Не удалось записать результат.") from exc
-    finally:
+        if final.read_bytes() != staged:
+            _fail("VERIFY_FAILED", "Проверка записанного результата не пройдена.")
+        tmp_path.unlink()
+        tmp_path = None
+        return final, digest, residual_count
+    except (EngineError, OSError, UnicodeDecodeError) as exc:
         if fd >= 0:
             os.close(fd)
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
+        leftover = []
+        for path in (final, tmp_path):
+            if path is not None:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    leftover.append(path.name)
+        if leftover:
+            names = ", ".join(leftover)
+            raise EngineError("OUTPUT_CLEANUP_FAILED",
+                              f"Не удалось удалить непроверенный файл ({names}) в папке результата.") from exc
+        if isinstance(exc, EngineError):
+            raise
+        code = "VERIFY_FAILED" if final is not None else "WRITE_FAILED"
+        raise EngineError(code, "Не удалось записать или проверить результат.") from exc
 
 
 def _export(request: dict[str, Any]) -> dict[str, Any]:
@@ -222,33 +247,16 @@ def _export(request: dict[str, Any]) -> dict[str, Any]:
     if not target_dir.is_dir():
         _fail("INVALID_OUTPUT_DIR", "Папка результата недоступна.")
     replacement = _new_text(text, findings, choices).encode("utf-8")
-    target = _atomic_new_file(target_dir, replacement)
-    try:
-        # Reopen published output; do not trust in-memory replacement alone.
-        checked = target.read_bytes()
-        if checked != replacement:
-            _fail("VERIFY_FAILED", "Проверка записанного результата не пройдена.")
-        decoded = checked.decode("utf-8", errors="strict")
-        selected_values = {f["value"] for f in findings if choices[f["id"]] == "redact"}
-        if any(value in decoded for value in selected_values):
-            _fail("RESIDUAL_SELECTED_VALUE", "Выбранное для скрытия значение осталось в результате.")
-        residual = _findings(decoded, hashlib.sha256(checked).hexdigest())
-        output = {
-            "path": str(target.absolute()), "sha256": hashlib.sha256(checked).hexdigest(),
-            "profile": PROFILE, "check": "passed",
-            "redacted": sum(action == "redact" for action in choices.values()),
-            "kept": sum(action == "keep" for action in choices.values()),
-            "residual_findings": len(residual),
-        }
-        return {"v": 1, "ok": True, "output": output}
-    except (EngineError, OSError, UnicodeDecodeError) as exc:
-        try:
-            target.unlink(missing_ok=True)
-        except OSError:
-            pass
-        if isinstance(exc, EngineError):
-            raise
-        raise EngineError("VERIFY_FAILED", "Проверка записанного результата не пройдена.") from exc
+    selected_values = {f["value"] for f in findings if choices[f["id"]] == "redact"}
+    target, digest, residual_count = _verified_new_file(target_dir, replacement, selected_values)
+    output = {
+        "path": str(target.absolute()), "sha256": digest,
+        "profile": PROFILE, "check": "passed",
+        "redacted": sum(action == "redact" for action in choices.values()),
+        "kept": sum(action == "keep" for action in choices.values()),
+        "residual_findings": residual_count,
+    }
+    return {"v": 1, "ok": True, "output": output}
 
 
 def handle(request: Any) -> dict[str, Any]:

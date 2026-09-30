@@ -9,6 +9,7 @@ use std::{
 
 use serde::Serialize;
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use tauri::{AppHandle, State};
 use tauri_plugin_dialog::{DialogExt, FilePath};
 use tauri_plugin_shell::{process::CommandEvent, ShellExt};
@@ -28,6 +29,7 @@ struct BridgeState {
 #[derive(Serialize)]
 struct Preview {
     text: String,
+    sha256: String,
 }
 
 fn safe_error(code: &'static str, message: &'static str) -> Value {
@@ -164,9 +166,10 @@ async fn read_preview(path: String, state: State<'_, BridgeState>) -> Result<Pre
     }
     // Preserve U+FEFF if the original has a UTF-8 BOM: Python finding offsets
     // count code points in the decoded original, including that first character.
+    let digest = format!("{:x}", Sha256::digest(&bytes));
     let text = String::from_utf8(bytes)
         .map_err(|_| "Файл не является текстом UTF-8.".to_owned())?;
-    Ok(Preview { text })
+    Ok(Preview { text, sha256: digest })
 }
 
 fn exact_keys(object: &Map<String, Value>, keys: &[&str]) -> bool {

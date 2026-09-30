@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from neitra_engine.core import handle
 
@@ -114,13 +115,37 @@ class EngineTests(unittest.TestCase):
         first, second = analysis["findings"]
         self.assertNotEqual(first["id"], second["id"])
         # A retained duplicate would defeat the required whole-value verification.
-        mixed = self.export(analysis, {first["id"]: "redact", second["id"]: "keep"})
+        with patch("neitra_engine.core.os.link") as publish:
+            mixed = self.export(analysis, {first["id"]: "redact", second["id"]: "keep"})
+            publish.assert_not_called()
         self.assertEqual(mixed["error"]["code"], "RESIDUAL_SELECTED_VALUE")
         self.assertEqual(list(self.output.iterdir()), [])
         both = self.export(analysis, {first["id"]: "redact", second["id"]: "redact"})
         self.assertTrue(both["ok"], both)
         self.assertEqual(Path(both["output"]["path"]).read_text(encoding="utf-8"),
                          "[СКРЫТО] and [СКРЫТО]")
+
+    def test_failed_final_check_reports_uncleared_file(self) -> None:
+        analysis = self.analyze("a@b.ru")
+        original_read = Path.read_bytes
+        original_unlink = Path.unlink
+
+        def read(path: Path) -> bytes:
+            if path.name.startswith("neitra-") and path.suffix == ".txt":
+                return b"changed after publication"
+            return original_read(path)
+
+        def unlink(path: Path, *args: object, **kwargs: object) -> None:
+            if path.name.startswith("neitra-") and path.suffix == ".txt":
+                raise PermissionError("locked by another process")
+            original_unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "read_bytes", read), patch.object(Path, "unlink", unlink):
+            response = self.export(analysis, {analysis["findings"][0]["id"]: "redact"})
+        self.assertEqual(response["error"]["code"], "OUTPUT_CLEANUP_FAILED")
+        remaining = list(self.output.iterdir())
+        self.assertEqual(len(remaining), 1)
+        self.assertIn(remaining[0].name, response["error"]["message"])
 
     def test_overlap_resolves_to_email(self) -> None:
         analysis = self.analyze("foo+79991234567@example.ru")
