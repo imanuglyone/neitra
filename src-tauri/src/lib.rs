@@ -315,15 +315,19 @@ async fn send_to_sidecar(app: &AppHandle, request: &Value) -> Result<Value, Valu
 }
 
 #[tauri::command]
-async fn engine_request(app: AppHandle, state: State<'_, BridgeState>, mut request: Value) -> Value {
+async fn engine_request(
+    app: AppHandle,
+    state: State<'_, BridgeState>,
+    mut request: Value,
+) -> Result<Value, String> {
     if let Err(error) = validate_request(&mut request, &state) {
-        return error;
+        return Ok(error);
     }
     // One request at a time: the second call waits while the first is in progress.
     let _single_job = state.engine_queue.lock().await;
-    send_to_sidecar(&app, &request)
+    Ok(send_to_sidecar(&app, &request)
         .await
-        .unwrap_or_else(|error| error)
+        .unwrap_or_else(|error| error))
 }
 
 pub fn run() {
