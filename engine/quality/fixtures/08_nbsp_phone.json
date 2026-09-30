@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "id": "08_nbsp_phone",
+  "family_id": "spacing",
+  "profile": "txt.utf8.v1",
+  "source_channel": "visible_text",
+  "encoding": "utf-8",
+  "bom": false,
+  "text": "Тел.: +7 (999) 123-45-67",
+  "fully_reviewed": true,
+  "gold": [
+    {
+      "category": "phone",
+      "start": 6,
+      "end": 24,
+      "surface": "+7 (999) 123-45-67"
+    }
+  ]
+}

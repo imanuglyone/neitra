@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Neitra TXT synthetic fixture v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "id", "family_id", "profile", "source_channel", "encoding", "bom", "text", "fully_reviewed", "gold"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "id": {"type": "string", "pattern": "^[a-z0-9_-]+$"},
+    "family_id": {"type": "string", "pattern": "^[a-z0-9_-]+$"},
+    "profile": {"const": "txt.utf8.v1"},
+    "source_channel": {"const": "visible_text"},
+    "encoding": {"const": "utf-8"},
+    "bom": {"type": "boolean"},
+    "text": {"type": "string"},
+    "fully_reviewed": {"const": true},
+    "gold": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["category", "start", "end", "surface"],
+        "properties": {
+          "category": {"enum": ["email", "phone"]},
+          "start": {"type": "integer", "minimum": 0},
+          "end": {"type": "integer", "minimum": 1},
+          "surface": {"type": "string", "minLength": 1}
+        }
+      }
+    }
+  }
+}

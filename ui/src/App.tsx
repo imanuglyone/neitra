@@ -225,6 +225,7 @@ export default function App() {
 
   const showInText = (finding: Finding) => {
     if (!active || active.preview === undefined) return
+    setView('before')
     setFocusTarget({ fileKey: active.key, findingId: finding.id })
     // Selecting the same card again should still bring the mark into view.
     requestAnimationFrame(() => document.getElementById('active-document-hit')?.scrollIntoView({ block: 'center', behavior: 'smooth' }))
@@ -239,6 +240,7 @@ export default function App() {
     const remaining = findings.filter(finding => !active.decisions[finding.id])
     setFilter('unreviewed')
     setFindingPage(Math.floor(remaining.findIndex(finding => finding.id === next.id) / FINDINGS_PER_PAGE))
+    setView('before')
     setFocusTarget({ fileKey: active.key, findingId: next.id })
     requestAnimationFrame(() => document.getElementById('active-finding-card')?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }))
   }

@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "id": "02_emoji_offset",
+  "family_id": "emoji",
+  "profile": "txt.utf8.v1",
+  "source_channel": "visible_text",
+  "encoding": "utf-8",
+  "bom": false,
+  "text": "🙂 Напишите jane.doe+tag@example.com.",
+  "fully_reviewed": true,
+  "gold": [
+    {
+      "category": "email",
+      "start": 11,
+      "end": 35,
+      "surface": "jane.doe+tag@example.com"
+    }
+  ]
+}

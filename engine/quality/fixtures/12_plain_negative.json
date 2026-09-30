@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "12_plain_negative",
+  "family_id": "plain_negative",
+  "profile": "txt.utf8.v1",
+  "source_channel": "visible_text",
+  "encoding": "utf-8",
+  "bom": false,
+  "text": "Версия 1.2.3; дата 2026-09-30.",
+  "fully_reviewed": true,
+  "gold": []
+}

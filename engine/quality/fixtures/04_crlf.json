@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "id": "04_crlf",
+  "family_id": "linebreaks",
+  "profile": "txt.utf8.v1",
+  "source_channel": "visible_text",
+  "encoding": "utf-8",
+  "bom": false,
+  "text": "Письмо\r\nsupport@example.org,\r\nконец",
+  "fully_reviewed": true,
+  "gold": [
+    {
+      "category": "email",
+      "start": 8,
+      "end": 27,
+      "surface": "support@example.org"
+    }
+  ]
+}

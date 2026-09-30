@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "id": "01_bom_ru",
+  "family_id": "bom_ru",
+  "profile": "txt.utf8.v1",
+  "source_channel": "visible_text",
+  "encoding": "utf-8",
+  "bom": true,
+  "text": "Контакт: ivan@example.test\n",
+  "fully_reviewed": true,
+  "gold": [
+    {
+      "category": "email",
+      "start": 10,
+      "end": 27,
+      "surface": "ivan@example.test"
+    }
+  ]
+}

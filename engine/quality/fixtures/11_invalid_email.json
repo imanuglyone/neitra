@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "11_invalid_email",
+  "family_id": "invalid_email",
+  "profile": "txt.utf8.v1",
+  "source_channel": "visible_text",
+  "encoding": "utf-8",
+  "bom": false,
+  "text": "Ошибочная запись a..b@example.test",
+  "fully_reviewed": true,
+  "gold": []
+}

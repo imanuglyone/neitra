@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "id": "05_mixed_language",
+  "family_id": "mixed",
+  "profile": "txt.utf8.v1",
+  "source_channel": "visible_text",
+  "encoding": "utf-8",
+  "bom": false,
+  "text": "RU/EN: отдел qa.team@example.net сообщает.",
+  "fully_reviewed": true,
+  "gold": [
+    {
+      "category": "email",
+      "start": 13,
+      "end": 32,
+      "surface": "qa.team@example.net"
+    }
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "id": "03_duplicate_email",
+  "family_id": "duplicate",
+  "profile": "txt.utf8.v1",
+  "source_channel": "visible_text",
+  "encoding": "utf-8",
+  "bom": false,
+  "text": "a@b.test и снова a@b.test",
+  "fully_reviewed": true,
+  "gold": [
+    {
+      "category": "email",
+      "start": 0,
+      "end": 8,
+      "surface": "a@b.test"
+    },
+    {
+      "category": "email",
+      "start": 17,
+      "end": 25,
+      "surface": "a@b.test"
+    }
+  ]
+}

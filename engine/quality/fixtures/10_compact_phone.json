@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "id": "10_compact_phone",
+  "family_id": "compact",
+  "profile": "txt.utf8.v1",
+  "source_channel": "visible_text",
+  "encoding": "utf-8",
+  "bom": false,
+  "text": "Тел.: 89991234567",
+  "fully_reviewed": true,
+  "gold": [
+    {
+      "category": "phone",
+      "start": 6,
+      "end": 17,
+      "surface": "89991234567"
+    }
+  ]
+}
