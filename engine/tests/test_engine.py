@@ -119,7 +119,8 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(list(self.output.iterdir()), [])
         both = self.export(analysis, {first["id"]: "redact", second["id"]: "redact"})
         self.assertTrue(both["ok"], both)
-        self.assertEqual(Path(both["output"]["path"]).read_text(), "[СКРЫТО] and [СКРЫТО]")
+        self.assertEqual(Path(both["output"]["path"]).read_text(encoding="utf-8"),
+                         "[СКРЫТО] and [СКРЫТО]")
 
     def test_overlap_resolves_to_email(self) -> None:
         analysis = self.analyze("foo+79991234567@example.ru")
