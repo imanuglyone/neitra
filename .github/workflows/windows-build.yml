@@ -69,9 +69,16 @@ jobs:
           rustc --version
           cargo --version
 
+      - name: Verify locked Rust dependencies
+        shell: pwsh
+        run: cargo metadata --locked --manifest-path src-tauri/Cargo.toml --format-version 1 > $null
+
       - name: Build unsigned NSIS installer
         shell: pwsh
-        run: .\ui\node_modules\.bin\tauri.cmd build
+        run: |
+          .\ui\node_modules\.bin\tauri.cmd build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git diff --exit-code -- src-tauri/Cargo.lock
 
       - name: Preserve generated Cargo lockfile
         if: always()

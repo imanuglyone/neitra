@@ -12,6 +12,9 @@ if ($config.bundle.windows.nsis.installMode -ne 'currentUser') {
 $uninstallRoot = 'Registry::HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Uninstall'
 
 function Get-NeitraInstallEntries {
+    if (-not (Test-Path -LiteralPath $uninstallRoot)) {
+        return
+    }
     $matching = @(
         Get-ChildItem -LiteralPath $uninstallRoot | ForEach-Object {
             $entry = Get-ItemProperty -LiteralPath $_.PSPath
