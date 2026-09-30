@@ -5,15 +5,17 @@ import {
   LockKeyhole, Moon, Plus, Search, Settings2, ShieldCheck, Sun, Trash2, UploadCloud, X,
 } from 'lucide-react'
 import { categoryNames, type AnalyzeResult, type Decision, type FileEntry, type Finding } from './types'
-import { chooseFiles, chooseOutputDirectory, demoAnalyze, desktop, engineRequest, readPreview } from './transport'
+import { chooseFiles, chooseOutputDirectory, demoAnalyze, desktop, engineRequest, readPreview, readVerifiedOutput } from './transport'
 
 type Page = 'work' | 'history' | 'settings' | 'help'
 type Filter = 'all' | 'possible' | 'certain' | 'unreviewed'
-type View = 'before' | 'after'
+type View = 'before' | 'after' | 'result'
 type Theme = 'light' | 'dark'
 const PREVIEW_LIMIT = 1024 * 1024
+const FINDINGS_PER_PAGE = 50
 
 function errorText(error: unknown): string {
+  if (typeof error === 'string') return error
   if (error && typeof error === 'object' && 'message' in error && typeof error.message === 'string') {
     return error.message
   }
@@ -37,8 +39,8 @@ function badgeCategory(category: Finding['category']) {
   return categoryNames[category] ?? category
 }
 
-function DocumentText({ text, findings, decisions, view }: {
-  text: string; findings: Finding[]; decisions: Record<string, Decision>; view: View
+function DocumentText({ text, findings, decisions, view, activeFindingId }: {
+  text: string; findings: Finding[]; decisions: Record<string, Decision>; view: View; activeFindingId?: string
 }) {
   const chars = Array.from(text)
   const elements: ReactNode[] = []
@@ -51,7 +53,9 @@ function DocumentText({ text, findings, decisions, view }: {
     elements.push(
       <mark
         key={finding.id}
-        className={`text-mark ${decision === 'redact' ? 'mark-redact' : decision === 'keep' ? 'mark-keep' : 'mark-pending'}`}
+        id={finding.id === activeFindingId ? 'active-document-hit' : undefined}
+        tabIndex={finding.id === activeFindingId ? -1 : undefined}
+        className={`text-mark ${finding.id === activeFindingId ? 'mark-active ' : ''}${decision === 'redact' ? 'mark-redact' : decision === 'keep' ? 'mark-keep' : 'mark-pending'}`}
         title={`${badgeCategory(finding.category)} · ${decision === 'redact' ? 'скрыть' : decision === 'keep' ? 'оставить' : 'решение не принято'}`}
       >{replacement ? '[СКРЫТО]' : chars.slice(finding.start, finding.end).join('')}</mark>,
     )
@@ -61,15 +65,16 @@ function DocumentText({ text, findings, decisions, view }: {
   return <div className="document-text">{elements}</div>
 }
 
-function FindingCard({ finding, decision, onDecision }: {
+function FindingCard({ finding, decision, onDecision, onShow, active, previewAvailable }: {
   finding: Finding; decision?: Decision; onDecision: (action: Decision) => void
+  onShow: () => void; active: boolean; previewAvailable: boolean
 }) {
   const index = finding.context.indexOf(finding.value)
   const context = index >= 0 ? <>
     {finding.context.slice(0, index)}<strong>{finding.value}</strong>{finding.context.slice(index + finding.value.length)}
   </> : finding.context
   return (
-    <article className={`finding-card ${decision ? 'is-reviewed' : ''}`}>
+    <article id={active ? 'active-finding-card' : undefined} className={`finding-card ${decision ? 'is-reviewed' : ''} ${active ? 'is-active' : ''}`}>
       <div className="finding-top">
         <span className={`confidence ${finding.confidence}`}>{finding.confidence === 'certain' ? 'Уверенная находка' : 'Возможно'}</span>
         <span className="finding-type">{badgeCategory(finding.category)}</span>
@@ -77,6 +82,10 @@ function FindingCard({ finding, decision, onDecision }: {
       <div className="finding-value">{finding.value}</div>
       <p className="finding-context">…{context}…</p>
       <div className="finding-meta">Текст документа · символы {finding.start + 1}–{finding.end}</div>
+      <button type="button" className="finding-locate" onClick={onShow} disabled={!previewAvailable}
+        aria-label={`Показать в тексте: ${badgeCategory(finding.category)}, символы ${finding.start + 1}–${finding.end}`}>
+        <Search size={14} /> Показать в тексте
+      </button>
       <div className="decision-row" role="group" aria-label={`Решение: ${finding.value}`}>
         <button type="button" className={decision === 'redact' ? 'decision selected-redact' : 'decision'} onClick={() => onDecision('redact')} aria-pressed={decision === 'redact'}>
           <LockKeyhole size={14} /> Скрыть
@@ -96,6 +105,8 @@ export default function App() {
   const [selected, setSelected] = useState<string | null>(null)
   const [filter, setFilter] = useState<Filter>('all')
   const [view, setView] = useState<View>('before')
+  const [findingPage, setFindingPage] = useState(0)
+  const [focusTarget, setFocusTarget] = useState<{ fileKey: string; findingId: string } | null>(null)
   const [dragging, setDragging] = useState(false)
   const [queueTick, setQueueTick] = useState(0)
   const [globalError, setGlobalError] = useState('')
@@ -195,8 +206,42 @@ export default function App() {
   const showFindings = useMemo(() => findings.filter(finding =>
     filter === 'all' || (filter === 'unreviewed' ? !active?.decisions[finding.id] : finding.confidence === filter),
   ), [findings, filter, active?.decisions])
+  const findingPageCount = Math.max(1, Math.ceil(showFindings.length / FINDINGS_PER_PAGE))
+  const currentFindingPage = Math.min(findingPage, findingPageCount - 1)
+  const pageFindings = showFindings.slice(currentFindingPage * FINDINGS_PER_PAGE, (currentFindingPage + 1) * FINDINGS_PER_PAGE)
+  const activeFindingId = focusTarget?.fileKey === active?.key ? focusTarget.findingId : undefined
   const completed = items.filter(item => item.status === 'ready' || item.status === 'exported').length
   const pending = items.filter(item => item.status === 'queued' || item.status === 'analyzing').length
+
+  useEffect(() => {
+    if (!activeFindingId || active?.preview === undefined || page !== 'work') return
+    const frame = requestAnimationFrame(() => {
+      const mark = document.getElementById('active-document-hit')
+      mark?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+      mark?.focus({ preventScroll: true })
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [activeFindingId, active?.key, active?.preview, page, view])
+
+  const showInText = (finding: Finding) => {
+    if (!active || active.preview === undefined) return
+    setFocusTarget({ fileKey: active.key, findingId: finding.id })
+    // Selecting the same card again should still bring the mark into view.
+    requestAnimationFrame(() => document.getElementById('active-document-hit')?.scrollIntoView({ block: 'center', behavior: 'smooth' }))
+  }
+
+  const nextUnreviewed = () => {
+    if (!active || !unreviewed) return
+    const index = findings.findIndex(finding => finding.id === activeFindingId)
+    const next = [...findings.slice(index + 1), ...findings.slice(0, index + 1)]
+      .find(finding => !active.decisions[finding.id])
+    if (!next) return
+    const remaining = findings.filter(finding => !active.decisions[finding.id])
+    setFilter('unreviewed')
+    setFindingPage(Math.floor(remaining.findIndex(finding => finding.id === next.id) / FINDINGS_PER_PAGE))
+    setFocusTarget({ fileKey: active.key, findingId: next.id })
+    requestAnimationFrame(() => document.getElementById('active-finding-card')?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }))
+  }
 
   const decide = (id: string, action: Decision) => {
     if (!active || active.status !== 'ready') return
@@ -221,7 +266,16 @@ export default function App() {
         updateItem(active.key, { status: 'ready', error: 'Проверка результата не завершена. Файл нельзя считать готовым.' })
         return
       }
-      updateItem(active.key, { status: 'exported', exportResult: response, error: undefined })
+      let verifiedPreview: string | undefined
+      let verifiedPreviewError: string | undefined
+      try {
+        const opened = await readVerifiedOutput(response.output.path)
+        if (opened.sha256 !== response.output.sha256) throw new Error('Хеш результата не совпал с проверенным экспортом.')
+        verifiedPreview = opened.text
+      } catch (error) {
+        verifiedPreviewError = `Повторный просмотр результата недоступен: ${errorText(error)} Проверьте файл перед передачей.`
+      }
+      updateItem(active.key, { status: 'exported', exportResult: response, verifiedPreview, verifiedPreviewError, error: undefined })
     } catch {
       updateItem(active.key, { status: 'ready', error: 'Не удалось завершить экспорт. Исходный документ не менялся.' })
     }
@@ -268,7 +322,7 @@ export default function App() {
           </div> : <>
             <div className="queue-toolbar"><div><strong>Файлы в сеансе</strong><span>{completed} из {items.length} обработано{pending ? ` · ${pending} в очереди` : ''}</span></div><button className="button-quiet" onClick={addFiles}><Plus size={16} /> Добавить</button></div>
             <div className="file-strip" aria-label="Файлы сеанса">
-              {items.map(item => <button key={item.key} type="button" className={`file-chip ${active?.key === item.key ? 'selected' : ''}`} onClick={() => { setSelected(item.key); setFilter('all'); setView('before') }}>
+              {items.map(item => <button key={item.key} type="button" className={`file-chip ${active?.key === item.key ? 'selected' : ''}`} onClick={() => { setSelected(item.key); setFilter('all'); setView('before'); setFindingPage(0); setFocusTarget(null) }}>
                 <FileText size={17} /><span className="file-chip-name">{item.name}</span>
                 <span className={`status-dot ${item.status}`} aria-label={item.status} />
               </button>)}
@@ -282,12 +336,12 @@ export default function App() {
               {(active.status === 'unsupported' || active.status === 'error') && <div className="problem-state" role="alert"><AlertCircle size={24} /><strong>{active.status === 'unsupported' ? 'Профиль файла пока не поддерживается' : 'Не удалось обработать файл'}</strong><p>{active.error}</p><button className="button-secondary" onClick={addFiles}>Выбрать другой файл</button></div>}
               {(active.status === 'ready' || active.status === 'exporting' || active.status === 'exported') && <>
                 <div className="summary-band"><span className="summary-icon"><Search size={19} /></span><div><small>ОБНАРУЖЕНО</small><strong>{findings.length} {findings.length === 1 ? 'находка' : 'находок'}</strong></div><span className="summary-divider" /><div><small>НУЖНО РЕШЕНИЕ</small><strong>{unreviewed}</strong></div><span className="summary-tag">TXT · полный охват профиля</span></div>
-                <div className="preview-heading"><div><strong>Предпросмотр</strong><span>Подсветка помогает проверить находки и не заменяет проверку выходного файла.</span></div><div className="segmented"><button className={view === 'before' ? 'selected' : ''} onClick={() => setView('before')}>До</button><button className={view === 'after' ? 'selected' : ''} onClick={() => setView('after')}>После</button></div></div>
-                <div className="paper-wrap"><div className="paper-label"><FileText size={14} /> Текст документа <span>{view === 'after' ? 'Предполагаемые замены' : 'Оригинал'}</span></div>
-                  {active.preview !== undefined ? <DocumentText text={active.preview} findings={findings} decisions={active.decisions} view={view} /> : <div className="preview-unavailable"><Info size={20} />{active.previewError ?? 'Загружаем предпросмотр…'}</div>}
+                <div className="preview-heading"><div><strong>Предпросмотр</strong><span>{view === 'result' ? 'Повторно открытый сохранённый TXT, сверенный по SHA-256.' : view === 'after' ? 'План замен по принятым решениям. Это не открытый выходной файл.' : 'Подсветка помогает проверить находки и не заменяет проверку выходного файла.'}</span></div><div className="segmented" aria-label="Режим предпросмотра"><button className={view === 'before' ? 'selected' : ''} onClick={() => setView('before')}>До</button><button className={view === 'after' ? 'selected' : ''} onClick={() => setView('after')}>План замен</button>{active.status === 'exported' && active.verifiedPreview !== undefined && <button className={view === 'result' ? 'selected' : ''} onClick={() => setView('result')}>Результат</button>}</div></div>
+                <div className="paper-wrap"><div className="paper-label"><FileText size={14} /> Текст документа <span>{view === 'result' ? 'Сохранённый файл' : view === 'after' ? 'План, выходной файл не открыт' : 'Оригинал'}</span></div>
+                  {view === 'result' ? active.verifiedPreview !== undefined ? <div className="document-text">{active.verifiedPreview}</div> : <div className="preview-unavailable"><Info size={20} />Сохранённый файл не удалось повторно открыть.</div> : active.preview !== undefined ? <DocumentText text={active.preview} findings={findings} decisions={active.decisions} view={view} activeFindingId={activeFindingId} /> : <div className="preview-unavailable"><Info size={20} />{active.previewError ?? 'Загружаем предпросмотр…'}</div>}
                 </div>
                 {active.error && <div role="alert" className="inline-error"><AlertCircle size={17} />{active.error}</div>}
-                {active.status === 'exported' && active.exportResult && <div className="export-success" role="status"><CheckCircle2 size={21} /><div><strong>Экспорт завершён; проверка профиля пройдена</strong><p>{active.exportResult.output.path}</p><small>Скрыто: {active.exportResult.output.redacted} · Оставлено: {active.exportResult.output.kept} · Находок в результате: {active.exportResult.output.residual_findings}. Это не гарантия отсутствия всех чувствительных данных.</small></div></div>}
+                {active.status === 'exported' && active.exportResult && <div className="export-success" role="status"><CheckCircle2 size={21} /><div><strong>Экспорт завершён; проверка профиля пройдена</strong><p>{active.exportResult.output.path}</p><small>Скрыто: {active.exportResult.output.redacted} · Оставлено: {active.exportResult.output.kept} · Находок в результате: {active.exportResult.output.residual_findings}. Это не гарантия отсутствия всех чувствительных данных.</small>{active.verifiedPreviewError && <p role="alert">{active.verifiedPreviewError}</p>}</div></div>}
                 <div className="doc-actions"><div className="decision-progress"><span className="progress-track"><span style={{ width: `${findings.length ? ((findings.length - unreviewed) / findings.length) * 100 : 100}%` }} /></span><small>Решения: {findings.length - unreviewed} / {findings.length}</small></div>
                   <button className="button-primary" disabled={active.status !== 'ready' || unreviewed > 0 || !desktop} onClick={exportFile}>{active.status === 'exporting' ? 'Проверка результата…' : active.status === 'exported' ? 'Результат сохранён' : !desktop ? 'Экспорт в настольной версии' : 'Выбрать папку и экспортировать'}<ArrowRight size={17} /></button>
                 </div>
@@ -306,8 +360,11 @@ export default function App() {
         <div className="inspector-heading"><span className="inspector-icon"><ShieldCheck size={18} /></span><div><strong>Находки</strong><small>Проверка по документу</small></div><span className="inspector-count">{findings.length}</span></div>
         {!active || !active.result ? <div className="inspector-empty"><div className="inspector-illustration"><Search size={30} strokeWidth={1.5} /></div><h2>Находки появятся здесь</h2><p>После добавления TXT-файла покажем короткие фрагменты с контекстом. Вы примете решение по каждому из них.</p><div className="inspector-separator" /><strong>В первом срезе</strong><div className="scope-row"><span className="scope-dot" /> Поиск адресов электронной почты и телефонов</div><div className="scope-row"><span className="scope-dot" /> Возможные совпадения для ручной проверки</div><div className="scope-row"><span className="scope-dot" /> Проверка созданного TXT-файла</div></div> : <>
           <div className="inspector-summary"><div><strong>{findings.length - unreviewed}<span> / {findings.length}</span></strong><small>решений принято</small></div><div className="mini-track"><span style={{ width: `${findings.length ? ((findings.length - unreviewed) / findings.length) * 100 : 100}%` }} /></div></div>
-          <div className="filter-line" aria-label="Фильтр находок"><button className={filter === 'all' ? 'active' : ''} onClick={() => setFilter('all')}>Все</button><button className={filter === 'possible' ? 'active' : ''} onClick={() => setFilter('possible')}>Возможные</button><button className={filter === 'unreviewed' ? 'active' : ''} onClick={() => setFilter('unreviewed')}>Без решения</button></div>
-          <div className="findings-scroll">{showFindings.length ? showFindings.map(finding => <FindingCard key={finding.id} finding={finding} decision={active.decisions[finding.id]} onDecision={action => decide(finding.id, action)} />) : <div className="no-findings"><CheckCircle2 size={24} /><strong>{findings.length ? 'По фильтру ничего нет' : 'Совпадений не обнаружено'}</strong><p>{findings.length ? 'Выберите другой фильтр.' : 'Автоматический поиск не гарантирует отсутствие чувствительных данных. Просмотрите документ перед передачей.'}</p></div>}</div>
+          <div className="filter-line" aria-label="Фильтр находок"><button className={filter === 'all' ? 'active' : ''} onClick={() => { setFilter('all'); setFindingPage(0) }}>Все</button><button className={filter === 'possible' ? 'active' : ''} onClick={() => { setFilter('possible'); setFindingPage(0) }}>Возможные</button><button className={filter === 'unreviewed' ? 'active' : ''} onClick={() => { setFilter('unreviewed'); setFindingPage(0) }}>Без решения</button></div>
+          {unreviewed > 0 && <button type="button" className="next-unreviewed" onClick={nextUnreviewed}>Следующая без решения <ArrowRight size={15} /></button>}
+          <div className="findings-range" aria-live="polite">{showFindings.length ? `${currentFindingPage * FINDINGS_PER_PAGE + 1}–${Math.min((currentFindingPage + 1) * FINDINGS_PER_PAGE, showFindings.length)} из ${showFindings.length} по фильтру` : '0 находок по фильтру'}</div>
+          <div className="findings-scroll">{showFindings.length ? pageFindings.map(finding => <FindingCard key={finding.id} finding={finding} decision={active.decisions[finding.id]} onDecision={action => decide(finding.id, action)} onShow={() => showInText(finding)} active={activeFindingId === finding.id} previewAvailable={active.preview !== undefined} />) : <div className="no-findings"><CheckCircle2 size={24} /><strong>{findings.length ? 'По фильтру ничего нет' : 'Совпадений не обнаружено'}</strong><p>{findings.length ? 'Выберите другой фильтр.' : 'Автоматический поиск не гарантирует отсутствие чувствительных данных. Просмотрите документ перед передачей.'}</p></div>}</div>
+          {showFindings.length > FINDINGS_PER_PAGE && <div className="findings-pager" role="group" aria-label="Страницы находок"><button type="button" onClick={() => setFindingPage(currentFindingPage - 1)} disabled={currentFindingPage === 0} aria-label="Предыдущая страница находок"><ArrowLeft size={16} /></button><span>Страница {currentFindingPage + 1} из {findingPageCount}</span><button type="button" onClick={() => setFindingPage(currentFindingPage + 1)} disabled={currentFindingPage >= findingPageCount - 1} aria-label="Следующая страница находок"><ArrowRight size={16} /></button></div>}
           <div className="inspector-foot"><Info size={16} /><span>«Уверенно» означает оценку детектора, а не гарантированную правильность. Решение требуется для всех находок.</span></div>
         </>}
       </aside>}

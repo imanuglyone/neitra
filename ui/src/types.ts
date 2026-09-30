@@ -57,6 +57,8 @@ export interface FileEntry {
   previewError?: string
   error?: string
   exportResult?: ExportResult
+  verifiedPreview?: string
+  verifiedPreviewError?: string
 }
 
 export const categoryNames: Record<Category, string> = {

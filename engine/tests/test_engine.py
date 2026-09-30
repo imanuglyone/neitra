@@ -147,6 +147,30 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(len(remaining), 1)
         self.assertIn(remaining[0].name, response["error"]["message"])
 
+    def test_denied_atomic_publish_fails_without_result_or_staging_file(self) -> None:
+        analysis = self.analyze("a@b.ru")
+        with patch("neitra_engine.core.os.link", side_effect=PermissionError("hard links denied")):
+            response = self.export(analysis, {analysis["findings"][0]["id"]: "redact"})
+        self.assertFalse(response["ok"])
+        self.assertEqual(response["error"]["code"], "WRITE_FAILED")
+        self.assertEqual(list(self.output.iterdir()), [])
+        self.assertEqual(self.source.read_text(encoding="utf-8"), "a@b.ru")
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "FIFOs are POSIX-only")
+    def test_direct_fifo_is_rejected_before_blocking_open(self) -> None:
+        fifo = self.directory / "blocking.txt"
+        os.mkfifo(fifo)
+        payload = json.dumps({"v": 1, "op": "analyze", "path": str(fifo)}).encode()
+        proc = subprocess.run(
+            [sys.executable, "-m", "neitra_engine.sidecar"],
+            input=struct.pack(">I", len(payload)) + payload,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=3, check=True,
+        )
+        size = struct.unpack(">I", proc.stdout[:4])[0]
+        response = json.loads(proc.stdout[4:4 + size])
+        self.assertEqual(response["error"]["code"], "UNSUPPORTED_FORMAT")
+        self.assertEqual(len(proc.stdout), 4 + size)
+
     def test_overlap_resolves_to_email(self) -> None:
         analysis = self.analyze("foo+79991234567@example.ru")
         self.assertEqual(len(analysis["findings"]), 1)

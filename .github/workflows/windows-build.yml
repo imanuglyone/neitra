@@ -73,7 +73,21 @@ jobs:
         shell: pwsh
         run: .\ui\node_modules\.bin\tauri.cmd build
 
+      - name: Preserve generated Cargo lockfile
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: neitra-cargo-lock
+          path: src-tauri/Cargo.lock
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Verify installed NSIS package
+        shell: pwsh
+        run: .\ci\windows_installer_smoke.ps1
+
       - name: Preserve diagnostic installer
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: neitra-windows-x64-unsigned

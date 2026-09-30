@@ -55,13 +55,21 @@ def _load(path: Path) -> tuple[bytes, str, str]:
     if path.suffix.lower() != ".txt":
         _fail("UNSUPPORTED_FORMAT", "Поддерживается только текстовый файл UTF-8 TXT.")
     try:
-        # This version refuses symlinks and non-regular files. Files opened through
-        # an existing directory symlink are outside this profile's threat model.
-        if path.is_symlink():
-            _fail("UNSUPPORTED_FORMAT", "Символьная ссылка не поддерживается.")
-        with path.open("rb") as src:
-            if not stat.S_ISREG(os.fstat(src.fileno()).st_mode):
+        # Check before opening so a direct FIFO cannot block while waiting for a
+        # writer. On POSIX, no-follow/nonblocking flags also cover replacement
+        # between lstat and open. Parent-directory links remain out of scope.
+        entry = path.lstat()
+        if not stat.S_ISREG(entry.st_mode):
+            _fail("UNSUPPORTED_FORMAT", "Требуется обычный файл без символьных ссылок.")
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+        if os.name != "nt":
+            flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(path, flags), "rb") as src:
+            opened = os.fstat(src.fileno())
+            if not stat.S_ISREG(opened.st_mode):
                 _fail("UNSUPPORTED_FORMAT", "Требуется обычный файл.")
+            if (entry.st_dev, entry.st_ino) != (opened.st_dev, opened.st_ino):
+                _fail("READ_FAILED", "Исходный файл изменился при открытии.")
             raw = src.read(MAX_SOURCE_BYTES + 1)
         if len(raw) > MAX_SOURCE_BYTES:
             _fail("FILE_TOO_LARGE", "Файл превышает ограничение размера.")

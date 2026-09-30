@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::File,
     io::{Read, Take},
     path::{Path, PathBuf},
@@ -23,6 +23,7 @@ const ENGINE_TIMEOUT: Duration = Duration::from_secs(60);
 struct BridgeState {
     selected_files: Mutex<HashSet<PathBuf>>,
     selected_output_dir: Mutex<Option<PathBuf>>,
+    verified_outputs: Mutex<HashMap<PathBuf, String>>,
     engine_queue: AsyncMutex<()>,
 }
 
@@ -144,10 +145,18 @@ async fn select_output_dir(
         return Err("Выберите существующую папку сохранения.".to_owned());
     }
     let display = path_string(&real).map_err(str::to_owned)?;
-    *state
+    let mut selected = state
         .selected_output_dir
         .lock()
-        .map_err(|_| "Папка сохранения недоступна.".to_owned())? = Some(real);
+        .map_err(|_| "Папка сохранения недоступна.".to_owned())?;
+    if selected.as_ref() != Some(&real) {
+        state
+            .verified_outputs
+            .lock()
+            .map_err(|_| "Список результатов недоступен.".to_owned())?
+            .clear();
+    }
+    *selected = Some(real);
     Ok(Some(display))
 }
 
@@ -170,6 +179,92 @@ async fn read_preview(path: String, state: State<'_, BridgeState>) -> Result<Pre
     let text = String::from_utf8(bytes)
         .map_err(|_| "Файл не является текстом UTF-8.".to_owned())?;
     Ok(Preview { text, sha256: digest })
+}
+
+#[tauri::command]
+async fn read_verified_output(
+    path: String,
+    state: State<'_, BridgeState>,
+) -> Result<Preview, String> {
+    let real = canonical_txt(Path::new(&path))
+        .map_err(|_| "Результат недоступен или изменён.".to_owned())?;
+    let expected = state
+        .verified_outputs
+        .lock()
+        .map_err(|_| "Список результатов недоступен.".to_owned())?
+        .get(&real)
+        .cloned()
+        .ok_or_else(|| "Результат не был подтверждён в этом сеансе.".to_owned())?;
+    // The digest is checked against the bytes from the opened handle; a path
+    // substitution after canonicalization cannot disclose different content.
+    let file = File::open(&real).map_err(|_| "Результат недоступен или изменён.".to_owned())?;
+    let mut bytes = Vec::new();
+    file.take(MAX_PREVIEW + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "Результат недоступен или изменён.".to_owned())?;
+    if bytes.len() as u64 > MAX_PREVIEW {
+        return Err("Результат превышает предел просмотра 1 МиБ.".to_owned());
+    }
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    if digest != expected {
+        state
+            .verified_outputs
+            .lock()
+            .map_err(|_| "Список результатов недоступен.".to_owned())?
+            .remove(&real);
+        return Err("Результат изменился после экспорта.".to_owned());
+    }
+    let text = String::from_utf8(bytes)
+        .map_err(|_| "Результат не является текстом UTF-8.".to_owned())?;
+    Ok(Preview { text, sha256: digest })
+}
+
+fn authorize_export(response: &Value, request: &Value, state: &BridgeState) -> Result<(), Value> {
+    let output = response
+        .get("output")
+        .and_then(Value::as_object)
+        .ok_or_else(|| safe_error("ENGINE_PROTOCOL", "Некорректный ответ ядра."))?;
+    if output.get("check").and_then(Value::as_str) != Some("passed") {
+        return Err(safe_error("ENGINE_PROTOCOL", "Результат не прошёл проверку."));
+    }
+    let path = output
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| safe_error("ENGINE_PROTOCOL", "Некорректный ответ ядра."))?;
+    let digest = output
+        .get("sha256")
+        .and_then(Value::as_str)
+        .filter(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .ok_or_else(|| safe_error("ENGINE_PROTOCOL", "Некорректный ответ ядра."))?;
+    let real = canonical_txt(Path::new(path))
+        .map_err(|_| safe_error("OUTPUT_UNAVAILABLE", "Результат недоступен."))?;
+    let directory = request
+        .get("output_dir")
+        .and_then(Value::as_str)
+        .map(Path::new)
+        .ok_or_else(|| safe_error("ENGINE_PROTOCOL", "Некорректный ответ ядра."))?;
+    if real.parent() != Some(directory) {
+        return Err(safe_error("ENGINE_PROTOCOL", "Результат находится вне выбранной папки."));
+    }
+    // Keep the same lock order as select_output_dir. A folder switch during
+    // export revokes the old selection instead of restoring its authority.
+    let selected = state
+        .selected_output_dir
+        .lock()
+        .map_err(|_| safe_error("ENGINE_PROTOCOL", "Папка результата недоступна."))?;
+    if selected.as_deref() != Some(directory) {
+        return Err(safe_error("OUTPUT_DIR_CHANGED", "Папка сохранения изменилась во время экспорта."));
+    }
+    let mut outputs = state
+        .verified_outputs
+        .lock()
+        .map_err(|_| safe_error("ENGINE_PROTOCOL", "Список результатов недоступен."))?;
+    // Bound session authority, without persisting output paths or file content.
+    if outputs.len() >= 128 {
+        outputs.clear();
+    }
+    outputs.insert(real, digest.to_ascii_lowercase());
+    Ok(())
 }
 
 fn exact_keys(object: &Map<String, Value>, keys: &[&str]) -> bool {
@@ -328,9 +423,17 @@ async fn engine_request(
     }
     // One request at a time: the second call waits while the first is in progress.
     let _single_job = state.engine_queue.lock().await;
-    Ok(send_to_sidecar(&app, &request)
+    let response = send_to_sidecar(&app, &request)
         .await
-        .unwrap_or_else(|error| error))
+        .unwrap_or_else(|error| error);
+    if request.get("op").and_then(Value::as_str) == Some("export")
+        && response.get("ok") == Some(&Value::Bool(true))
+    {
+        if let Err(error) = authorize_export(&response, &request, &state) {
+            return Ok(error);
+        }
+    }
+    Ok(response)
 }
 
 pub fn run() {
@@ -342,6 +445,7 @@ pub fn run() {
             select_files,
             select_output_dir,
             read_preview,
+            read_verified_output,
             engine_request
         ])
         .run(tauri::generate_context!())
