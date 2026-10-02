@@ -12,9 +12,9 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).parents[1] / "prototypes"))
 
 from csv_canonical_v1 import (
-    MAX_BYTES, MAX_RESPONSE_BYTES, REDACTION, CsvEdit, CsvProfileError,
-    CsvSelection, export_csv_file, inspect_csv, map_csv_spans,
-    plan_csv_replacements, verify_csv_bytes,
+    MAX_BYTES, MAX_RESPONSE_BYTES, REDACTION, CsvCleanupError, CsvEdit,
+    CsvProfileError, CsvSelection, cleanup_paths, export_csv_file, inspect_csv,
+    map_csv_spans, plan_csv_replacements, verify_csv_bytes,
 )
 
 
@@ -185,6 +185,52 @@ class CanonicalCsvSpikeTests(unittest.TestCase):
             code(lambda: plan_csv_replacements(raw, digest, [edit])),
             "RESIDUAL_SELECTED_VALUE",
         )
+
+    def test_output_limit_is_checked_before_temporary_file_creation(self):
+        raw = b"value\r\nsecret@example.test\r\n"
+        selected = "secret@example.test"
+        edit = CsvEdit(1, 0, 0, len(selected), selected)
+        with tempfile.TemporaryDirectory() as directory:
+            with patch("csv_canonical_v1.MAX_OUTPUT_BYTES", 8):
+                with patch("csv_canonical_v1.tempfile.mkstemp") as mkstemp:
+                    self.assertEqual(
+                        code(lambda: export_csv_file(
+                            raw, hashlib.sha256(raw).hexdigest(), [edit], directory,
+                        )),
+                        "OUTPUT_LIMIT",
+                    )
+                    mkstemp.assert_not_called()
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+        plan = plan_csv_replacements(raw, hashlib.sha256(raw).hexdigest(), [edit])
+        with patch("csv_canonical_v1.MAX_OUTPUT_BYTES", len(plan.output_bytes) - 1):
+            self.assertEqual(
+                code(lambda: verify_csv_bytes(raw, plan, plan.output_bytes)),
+                "OUTPUT_LIMIT",
+            )
+
+    def test_cleanup_attempts_and_retries_both_paths_after_injected_unlink_errors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            temporary = Path(directory) / ".staging.tmp"
+            published = Path(directory) / "neitra-output.csv"
+            temporary.write_bytes(b"unverified staging")
+            published.write_bytes(b"unverified published")
+            calls = []
+            attempts = {temporary: 0, published: 0}
+
+            def flaky_unlink(path):
+                calls.append(path)
+                attempts[path] += 1
+                if attempts[path] == 1:
+                    raise PermissionError("injected unlink failure")
+                path.unlink(missing_ok=True)
+
+            errors = cleanup_paths(temporary, published, unlink=flaky_unlink)
+            self.assertEqual(len(errors), 2)
+            self.assertEqual(calls[:2], [temporary, published])
+            self.assertEqual(calls[2:], [temporary, published])
+            self.assertFalse(temporary.exists())
+            self.assertFalse(published.exists())
 
     def test_temp_and_published_files_are_reopened_before_success(self):
         raw = b"kind,value\r\ncontact,secret@example.test\r\n"

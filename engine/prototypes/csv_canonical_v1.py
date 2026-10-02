@@ -15,12 +15,13 @@ import os
 from pathlib import Path
 import secrets
 import tempfile
-from typing import Iterable
+from typing import Callable, Iterable
 
 
 PROFILE = "csv.canonical.utf8.v1"
 DIALECT_ID = "comma-crlf-quoted-double.v1"
 MAX_BYTES = 1024 * 1024
+MAX_OUTPUT_BYTES = 16 * 1024 * 1024  # spike hypothesis; bounded expansion headroom
 MAX_ROWS = 10_000
 MAX_COLUMNS = 200
 MAX_CELLS = 20_000  # preliminary spike limit; measure before product use
@@ -36,6 +37,16 @@ class CsvProfileError(ValueError):
     def __init__(self, code: str):
         super().__init__(code)
         self.code = code
+
+
+class CsvCleanupError(CsvProfileError):
+    """Cleanup did not remove every generated path; never signals export success."""
+
+    def __init__(self, error_numbers: tuple[int | None, ...], unresolved_count: int):
+        super().__init__("OUTPUT_CLEANUP_FAILED")
+        # Keep diagnostics content-free: do not retain paths or OS error messages.
+        self.error_numbers = error_numbers
+        self.unresolved_count = unresolved_count
 
 
 @dataclass(frozen=True)
@@ -115,11 +126,14 @@ class CsvFileExport:
     check: CsvCheck
 
 
-def _decode(raw: bytes) -> str:
+def _decode(
+    raw: bytes, *, max_bytes: int = MAX_BYTES,
+    limit_code: str = "RESOURCE_LIMIT",
+) -> str:
     if not isinstance(raw, bytes):
         raise CsvProfileError("INVALID_INPUT")
-    if len(raw) > MAX_BYTES:
-        raise CsvProfileError("RESOURCE_LIMIT")
+    if len(raw) > max_bytes:
+        raise CsvProfileError(limit_code)
     if raw.startswith((b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff")):
         raise CsvProfileError("ENCODING_UNSUPPORTED")
     try:
@@ -168,8 +182,16 @@ def _serialize(rows: list[list[str]]) -> bytes:
     return stream.getvalue().encode("utf-8")
 
 
-def _parse(raw: bytes) -> tuple[str, list[list[str]]]:
-    text = _decode(raw)
+def _check_output_budget(output: bytes) -> None:
+    if len(output) > MAX_OUTPUT_BYTES:
+        raise CsvProfileError("OUTPUT_LIMIT")
+
+
+def _parse(
+    raw: bytes, *, max_bytes: int = MAX_BYTES,
+    limit_code: str = "RESOURCE_LIMIT",
+) -> tuple[str, list[list[str]]]:
+    text = _decode(raw, max_bytes=max_bytes, limit_code=limit_code)
     if not text:
         raise CsvProfileError("CSV_EMPTY")
     commas, semicolons = _outside_quote_counts(text)
@@ -207,7 +229,7 @@ def _lex(
     rows: list[list[str]],
     requested: dict[tuple[int, int], list[tuple[int, CsvSelection]]] | None = None,
 ) -> tuple[tuple[CsvCell, ...], dict[int, CsvMappedRange]]:
-    # The file is bounded to 1 MiB, so a 32-bit byte-offset table is ample.
+    # Input/output profiles are capped well below 2**32 bytes.
     byte_at = array("I", [0])
     for char in text:
         byte_at.append(byte_at[-1] + len(char.encode("utf-8")))
@@ -447,6 +469,7 @@ def plan_csv_replacements(
         raise CsvProfileError("EDIT_INVALID")
     expected_rows, mapped = _expected_rows(inspection, edits, risk_cells)
     output = _serialize(expected_rows)
+    _check_output_budget(output)
     plan = CsvPlan(
         inspection.source_sha256, output, hashlib.sha256(output).hexdigest(),
         tuple(edits), tuple(risk_cells), mapped,
@@ -456,9 +479,14 @@ def plan_csv_replacements(
 
 
 def verify_csv_bytes(source_raw: bytes, plan: CsvPlan, staged_bytes: bytes) -> CsvCheck:
-    """Independently recompute expected edited cells and parse the staged bytes."""
-    if not isinstance(plan, CsvPlan) or not isinstance(staged_bytes, bytes):
+    """Recompute expected edited cells from source and decisions, then parse staging."""
+    if (
+        not isinstance(plan, CsvPlan) or not isinstance(staged_bytes, bytes)
+        or not isinstance(plan.output_bytes, bytes)
+    ):
         raise CsvProfileError("VERIFY_FAILED")
+    if len(staged_bytes) > MAX_OUTPUT_BYTES or len(plan.output_bytes) > MAX_OUTPUT_BYTES:
+        raise CsvProfileError("OUTPUT_LIMIT")
     source = inspect_csv(source_raw)
     if source.source_sha256 != plan.source_sha256:
         raise CsvProfileError("SOURCE_CHANGED")
@@ -469,6 +497,7 @@ def verify_csv_bytes(source_raw: bytes, plan: CsvPlan, staged_bytes: bytes) -> C
     if mapped != plan.mapped_ranges:
         raise CsvProfileError("VERIFY_FAILED")
     expected_bytes = _serialize(expected_rows)
+    _check_output_budget(expected_bytes)
     if (
         expected_bytes != plan.output_bytes
         or hashlib.sha256(expected_bytes).hexdigest() != plan.output_sha256
@@ -476,8 +505,9 @@ def verify_csv_bytes(source_raw: bytes, plan: CsvPlan, staged_bytes: bytes) -> C
     ):
         raise CsvProfileError("VERIFY_FAILED")
 
-    output_text, output_rows = _parse(staged_bytes)
-    del output_text
+    output_text, output_rows = _parse(
+        staged_bytes, max_bytes=MAX_OUTPUT_BYTES, limit_code="OUTPUT_LIMIT",
+    )
     if len(output_rows) != source.row_count or any(
         len(row) != source.column_count for row in output_rows
     ):
@@ -485,7 +515,7 @@ def verify_csv_bytes(source_raw: bytes, plan: CsvPlan, staged_bytes: bytes) -> C
     if output_rows != expected_rows:
         raise CsvProfileError("VERIFY_FAILED")
 
-    output_cells, _ = _lex(output_text_for(staged_bytes), output_rows)
+    output_cells, _ = _lex(output_text, output_rows)
     edited = {(edit.row, edit.column) for edit in plan.edits}
     edited.update(plan.risk_cells_to_redact)
     for original, result in zip(source.cells, output_cells, strict=True):
@@ -505,11 +535,7 @@ def verify_csv_bytes(source_raw: bytes, plan: CsvPlan, staged_bytes: bytes) -> C
     )
 
 
-def output_text_for(raw: bytes) -> str:
-    return _decode(raw)
-
-
-def export_csv_file(
+remove-output-text-helperdef export_csv_file(
     source_raw: bytes,
     expected_sha256: str,
     edits: list[CsvEdit],
@@ -575,10 +601,55 @@ def export_csv_file(
         raise CsvProfileError("OUTPUT_IO_FAILED") from exc
 
 
-def cleanup_paths(temporary: Path | None, published: Path | None) -> None:
-    try:
-        for path in (temporary, published):
-            if path is not None:
-                path.unlink(missing_ok=True)
-    except OSError as exc:
-        raise CsvProfileError("OUTPUT_CLEANUP_FAILED") from exc
+def cleanup_paths(
+    temporary: Path | None,
+    published: Path | None,
+    *,
+    unlink: Callable[[Path], None] | None = None,
+) -> tuple[int | None, ...]:
+    """Attempt every generated path independently, then retry remaining paths.
+
+    A persistent OS denial cannot be overridden by application code. In that
+    case CsvCleanupError is raised with unresolved_count > 0 and export remains
+    failed; paths and OS messages are intentionally omitted from the error.
+    """
+    unlink_path = unlink or (lambda path: path.unlink(missing_ok=True))
+    targets: list[Path] = []
+    for path in (temporary, published):
+        if path is not None and path not in targets:
+            targets.append(path)
+
+    error_numbers: list[int | None] = []
+
+    def is_missing(path: Path) -> bool:
+        try:
+            path.stat()
+        except FileNotFoundError:
+            return True
+        except OSError as exc:
+            error_numbers.append(exc.errno)
+            return False
+        return False
+
+    # First pass attempts both targets even if the first one fails.
+    for path in targets:
+        try:
+            unlink_path(path)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            error_numbers.append(exc.errno)
+
+    remaining = [path for path in targets if not is_missing(path)]
+    for path in remaining:
+        try:
+            unlink_path(path)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            error_numbers.append(exc.errno)
+
+    unresolved = [path for path in remaining if not is_missing(path)]
+    if unresolved:
+        raise CsvCleanupError(tuple(error_numbers), len(unresolved))
+    return tuple(error_numbers)

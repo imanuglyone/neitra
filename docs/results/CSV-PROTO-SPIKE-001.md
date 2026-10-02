@@ -16,7 +16,7 @@ The module does not invoke PII detectors, authorize paths, grant output access, 
 
 Accepted profile: UTF-8 without BOM/NUL, comma delimiter, CRLF row endings, double quote quoting with doubled quote escapes, equal column counts, canonical writer round trip. The parser does not run formula-like text. Semicolon-only input is rejected as ambiguous; semicolons within a comma-separated value are retained as data.
 
-Limits are **spike hypotheses**, not measured product targets: source 1 MiB, 10,000 rows, 200 columns, 20,000 total cells, 64 Ki codepoints per cell and a 6 MiB inventory-response budget inside the existing 8 MiB frame. The inventory budget deliberately leaves room for findings and context; a future analyzer must enforce the budget again on the complete response. No partial report is returned after a limit failure.
+Limits are **spike hypotheses**, not measured product targets: source 1 MiB, output 16 MiB, 10,000 rows, 200 columns, 20,000 total cells, 64 Ki codepoints per cell and a 6 MiB inventory-response budget inside the existing 8 MiB frame. The 16 MiB output cap is 16 times the source cap; it leaves bounded headroom for the UTF-8 redaction marker (14 bytes) replacing many one-byte selected characters, plus CSV serialization syntax. It is a conservative prototype resource bound, not a measured product target. The inventory budget deliberately leaves room for findings and context; a future analyzer must enforce the budget again on the complete response. No partial report is returned after a limit failure.
 
 Each cell records zero-based row/column, decoded value, whole-cell half-open UTF-8 byte range and a spreadsheet-interpretation risk flag. Findings are not generated in this spike. Selection mapping uses cell-local Unicode codepoint offsets and returns half-open source byte offsets; a selected escaped quote maps to both source quote bytes.
 
@@ -30,6 +30,8 @@ Export is permitted only when each flagged cell is explicitly replaced in full w
 
 The verifier does not trust the planned output or its hash as its expectation. It re-parses the unchanged source, rebuilds expected rows from the source cells, span edits and required full-cell replacements, then requires the staged bytes and parsed cell matrix to match exactly. It verifies the mapped source byte ranges again, retains exact raw syntax for untouched cells, rejects residual selected values and confirms dimensions. However, the expected-row calculation shares helper functions with the planner. The implementation is not an independently coded verifier, so these tests do not establish a common-mode-error guarantee.
 
+Cleanup attempts temporary and published paths independently, retries any path that remains, and collects OS error numbers without retaining paths or OS error text. If the filesystem persistently refuses deletion, the spike raises OUTPUT_CLEANUP_FAILED and never reports export success. No process can guarantee physical deletion when the operating system denies every removal attempt; recovery for that exceptional condition must be reported and handled by the host.
+
 The disk helper writes a temporary file in the requested existing directory, flushes it, reopens and checks it, then publishes under a random generic name using a no-clobber hard link. It reopens the published path and checks it again before returning success. It attempts cleanup after failure and reports cleanup failure separately. It accepts only bytes and a caller-supplied directory; it does **not** prove that the directory came from a user-selected host dialog. Production must add source-path reread/hash binding and host authorization/grant checks.
 
 ## Tests and execution
@@ -41,7 +43,9 @@ The new tests cover:
 - rejection of a forged plan that removes unselected text from an edited cell;
 - `+7`, negative numeric text and formula-like values as non-executed risk flags, with full-cell masking required for export;
 - strict encoding/dialect/shape behavior, semicolon data, and source/row/column/cell/field/response limits;
-- source hash mismatch, overlap, duplicate selected value and temporary/published disk reread.
+- source hash mismatch, overlap, duplicate selected value and temporary/published disk reread;
+- output-size rejection before temporary-file creation and before verification accepts staging bytes;
+- injected unlink failures showing both cleanup paths are attempted and retried independently, with both removed.
 
 Command intended for local or CI execution:
 
