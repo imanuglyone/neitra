@@ -1,0 +1,316 @@
+"""Fail-closed v2 contract tests while DOCX extraction is being validated."""
+
+from __future__ import annotations
+
+import hashlib
+from io import BytesIO
+from pathlib import Path
+import struct
+import tempfile
+import unittest
+import random
+import zlib
+from unittest.mock import patch
+from zipfile import ZIP_DEFLATED, ZipFile
+
+from neitra_engine.docx_minimal import _zip_layout_block
+from neitra_engine.v2 import handle_v2
+
+TYPES = b'''<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+<Default Extension="xml" ContentType="application/xml"/>
+<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>'''
+RELS = b'''<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="r1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>'''
+BODY = b'''<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>ali</w:t></w:r><w:r><w:t>ce@example.invalid</w:t></w:r></w:p></w:body></w:document>'''
+REPEATED_BODY = b'''<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>alice@example.invalid alice@example.invalid</w:t></w:r></w:p></w:body></w:document>'''
+
+
+def package(parts: list[tuple[str, bytes]]) -> bytes:
+    data = BytesIO()
+    with ZipFile(data, "w") as archive:
+        for name, value in parts:
+            archive.writestr(name, value)
+    return data.getvalue()
+
+
+def minimal_package(*extra: tuple[str, bytes]) -> bytes:
+    return package([
+        ("[Content_Types].xml", TYPES), ("_rels/.rels", RELS),
+        ("word/document.xml", BODY), *extra,
+    ])
+
+
+def append_deflate_trailer(raw: bytes, member_name: str, trailer: bytes) -> bytes:
+    """Add data after one valid raw-DEFLATE stream but inside its ZIP entry."""
+    data = bytearray(raw)
+    eocd = len(data) - 22
+    cd_offset = struct.unpack_from("<I", data, eocd + 16)[0]
+    cd_size = struct.unpack_from("<I", data, eocd + 12)[0]
+    cursor = cd_offset
+    selected = None
+    while cursor < cd_offset + cd_size:
+        name_len, extra_len, comment_len = struct.unpack_from("<HHH", data, cursor + 28)
+        name = bytes(data[cursor + 46:cursor + 46 + name_len]).decode("ascii")
+        if name == member_name:
+            selected = cursor
+            break
+        cursor += 46 + name_len + extra_len + comment_len
+    if selected is None:
+        raise AssertionError("ZIP member not found")
+    local = struct.unpack_from("<I", data, selected + 42)[0]
+    local_name_len, local_extra_len = struct.unpack_from("<HH", data, local + 26)
+    compressed = struct.unpack_from("<I", data, local + 18)[0]
+    data_start = local + 30 + local_name_len + local_extra_len
+    data_end = data_start + compressed
+    data[data_end:data_end] = trailer
+    struct.pack_into("<I", data, local + 18, compressed + len(trailer))
+    struct.pack_into("<I", data, selected + len(trailer) + 20, compressed + len(trailer))
+    struct.pack_into("<I", data, eocd + len(trailer) + 16, cd_offset + len(trailer))
+    return bytes(data)
+
+
+def add_unknown_zip_flag(raw: bytes, member_name: str, flag: int) -> bytes:
+    data = bytearray(raw)
+    eocd = len(data) - 22
+    cd_offset = struct.unpack_from("<I", data, eocd + 16)[0]
+    cd_size = struct.unpack_from("<I", data, eocd + 12)[0]
+    cursor = cd_offset
+    while cursor < cd_offset + cd_size:
+        name_len, extra_len, comment_len = struct.unpack_from("<HHH", data, cursor + 28)
+        name = bytes(data[cursor + 46:cursor + 46 + name_len]).decode("ascii")
+        if name == member_name:
+            local = struct.unpack_from("<I", data, cursor + 42)[0]
+            central_flags = struct.unpack_from("<H", data, cursor + 8)[0]
+            local_flags = struct.unpack_from("<H", data, local + 6)[0]
+            struct.pack_into("<H", data, cursor + 8, central_flags | flag)
+            struct.pack_into("<H", data, local + 6, local_flags | flag)
+            return bytes(data)
+        cursor += 46 + name_len + extra_len + comment_len
+    raise AssertionError("ZIP member not found")
+
+
+def package_with_raw_nul_name_suffix() -> bytes:
+    entries = [
+        (b"[Content_Types].xml", TYPES),
+        (b"_rels/.rels", RELS),
+        (b"word/document.xml\x00alice@example.invalid", BODY),
+    ]
+    local_records = bytearray()
+    central_records = bytearray()
+    for raw_name, content in entries:
+        offset = len(local_records)
+        crc = zlib.crc32(content) & 0xffffffff
+        local_records.extend(struct.pack(
+            "<4s5H3I2H", b"PK\x03\x04", 20, 0, 0, 0, 0, crc,
+            len(content), len(content), len(raw_name), 0,
+        ))
+        local_records.extend(raw_name)
+        local_records.extend(content)
+        central_records.extend(struct.pack(
+            "<4s6H3I5H2I", b"PK\x01\x02", 20, 20, 0, 0, 0, 0, crc,
+            len(content), len(content), len(raw_name), 0, 0, 0, 0, 0, offset,
+        ))
+        central_records.extend(raw_name)
+    cd_offset = len(local_records)
+    cd_size = len(central_records)
+    eocd = struct.pack("<4s4H2IH", b"PK\x05\x06", 0, 0, len(entries),
+                       len(entries), cd_size, cd_offset, 0)
+    return bytes(local_records + central_records + eocd)
+
+
+class V2ContractTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.folder = Path(temporary.name)
+        self.source = self.folder / "synthetic.docx"
+        self.target = self.folder / "output"
+        self.target.mkdir()
+        self.source.write_bytes(minimal_package(("orphan.txt", b"hidden")))
+
+    def analyze(self) -> dict:
+        return handle_v2({"v": 2, "op": "analyze", "path": str(self.source)})
+
+    def export(self, analysis: dict, **extra: object) -> dict:
+        request = {
+            "v": 2, "op": "export", "path": str(self.source),
+            "source_sha256": analysis["document"]["sha256"],
+            "manifest_digest": analysis["document"]["manifest_digest"],
+            "output_dir": str(self.target),
+            "output_profile": "docx.simple-main-text-to-txt.v1",
+            "accepted_loss_policy": "docx-to-plain-text.v1", "decisions": [],
+        }
+        request.update(extra)
+        return handle_v2(request)
+
+    def test_warning_only_inventory_never_claims_complete(self) -> None:
+        original = self.source.read_bytes()
+        response = self.analyze()
+        self.assertTrue(response["ok"], response)
+        self.assertEqual(response["document"]["coverage"], "incomplete")
+        self.assertFalse(response["document"]["export_allowed"])
+        self.assertIn("DOCX_EXTRACTOR_PENDING", response["document"]["block_codes"])
+        self.assertEqual(response["findings"], [])
+        self.assertEqual(response["texts"], [])
+        self.assertEqual(response["document"]["sha256"], hashlib.sha256(original).hexdigest())
+        self.assertEqual(response["document"]["manifest_digest"], self.analyze()["document"]["manifest_digest"])
+        self.assertEqual(self.source.read_bytes(), original)
+        self.assertEqual(self.export(response)["error"]["code"], "INCOMPLETE_COVERAGE")
+        self.assertEqual(list(self.target.iterdir()), [])
+
+    def test_inventory_includes_orphan_and_duplicate_as_blocked(self) -> None:
+        self.source.write_bytes(minimal_package(("word/document.xml", BODY),
+                                                ("orphan.txt", b"secret")))
+        response = self.analyze()
+        parts = [node for node in response["manifest"]["nodes"] if node["kind"] == "zip_entry"]
+        self.assertEqual(len(parts), 5)
+        self.assertEqual([part["ordinal"] for part in parts if part["structural_path"] == "/word/document.xml"], [0, 1])
+        self.assertIn("ZIP_DUPLICATE_NAME", response["document"]["block_codes"])
+        self.assertFalse(response["document"]["export_allowed"])
+
+    def test_archive_comment_is_explicit_surface(self) -> None:
+        data = BytesIO()
+        with ZipFile(data, "w") as archive:
+            for name, content in (("[Content_Types].xml", TYPES), ("_rels/.rels", RELS),
+                                  ("word/document.xml", BODY)):
+                archive.writestr(name, content)
+            archive.comment = b"hidden@example.test"
+        self.source.write_bytes(data.getvalue())
+        response = self.analyze()
+        self.assertIn("ZIP_COMMENT_UNREVIEWED", response["document"]["block_codes"])
+        self.assertIn("zip-comment", {n["id"] for n in response["manifest"]["nodes"]})
+        self.assertNotIn("hidden@example.test", str(response))
+
+    def test_source_or_manifest_change_and_explicit_loss(self) -> None:
+        analysis = self.analyze()
+        self.assertEqual(self.export(analysis, accepted_loss_policy="")["error"]["code"],
+                         "LOSS_POLICY_REQUIRED")
+        self.assertEqual(self.export(analysis, manifest_digest="0" * 64)["error"]["code"],
+                         "MANIFEST_CHANGED")
+        self.source.write_bytes(minimal_package(("orphan.txt", b"changed")))
+        self.assertEqual(self.export(analysis)["error"]["code"], "SOURCE_CHANGED")
+        self.assertEqual(list(self.target.iterdir()), [])
+
+    def test_malformed_requests_are_typed_and_do_not_echo_path(self) -> None:
+        sensitive = self.folder / "private-name.pdf"
+        sensitive.write_bytes(b"%PDF-1.7")
+        response = handle_v2({"v": 2, "op": "analyze", "path": str(sensitive)})
+        self.assertEqual(response["error"]["code"], "UNSUPPORTED_PROFILE")
+        self.assertNotIn(sensitive.name, str(response))
+        self.assertEqual(handle_v2({"v": 2, "op": "analyze", "path": str(self.source),
+                                    "extra": "x"})["error"]["code"], "INVALID_REQUEST")
+        self.assertEqual(handle_v2({"v": 3, "op": "analyze", "path": str(self.source)})
+                         ["error"]["code"], "UNSUPPORTED_VERSION")
+        self.assertEqual(handle_v2({"v": 2, "op": "other"})["error"]["code"], "UNKNOWN_OPERATION")
+
+    def test_minimal_docx_export_reopens_new_txt_and_preserves_source(self) -> None:
+        original = minimal_package()
+        self.source.write_bytes(original)
+        response = self.analyze()
+        self.assertTrue(response["document"]["export_allowed"], response)
+        self.assertEqual(response["document"]["coverage"], "complete")
+        self.assertEqual(len(response["findings"]), 1)
+        self.assertEqual(response["texts"][0]["text"], "alice@example.invalid")
+        self.assertEqual(len(response["spans"][0]["source_ranges"]), 2)
+        finding_id = response["findings"][0]["id"]
+        output = self.export(response, decisions=[{"id": finding_id, "action": "redact"}])
+        self.assertTrue(output["ok"], output)
+        result = output["output"]
+        self.assertEqual(result["check"]["status"], "passed")
+        self.assertTrue(result["check"]["reopened"])
+        self.assertEqual(result["check"]["declared_losses"], ["docx-to-plain-text.v1"])
+        self.assertEqual(Path(result["path"]).read_text(), "[СКРЫТО]")
+        self.assertEqual(self.source.read_bytes(), original)
+        self.assertEqual(len(list(self.target.iterdir())), 1)
+
+    def test_minimal_docx_requires_every_decision_and_blocks_residual_duplicate(self) -> None:
+        self.source.write_bytes(package([
+            ("[Content_Types].xml", TYPES), ("_rels/.rels", RELS),
+            ("word/document.xml", REPEATED_BODY),
+        ]))
+        response = self.analyze()
+        self.assertTrue(response["document"]["export_allowed"])
+        self.assertEqual(len(response["findings"]), 2)
+        self.assertEqual(self.export(response)["error"]["code"], "INVALID_DECISIONS")
+        choices = [{"id": response["findings"][0]["id"], "action": "redact"},
+                   {"id": response["findings"][1]["id"], "action": "keep"}]
+        self.assertEqual(self.export(response, decisions=choices)["error"]["code"],
+                         "VERIFY_FAILED")
+        self.assertEqual(list(self.target.iterdir()), [])
+
+    def test_unindexed_zip_suffix_is_visible_as_blocker_and_never_exports(self) -> None:
+        self.source.write_bytes(minimal_package() + b"UNINSPECTED_SECRET=alice@example.invalid")
+        response = self.analyze()
+        self.assertFalse(response["document"]["export_allowed"])
+        self.assertIn("ZIP_LAYOUT_UNINSPECTED", response["document"]["block_codes"])
+        self.assertIn("zip-layout", {node["id"] for node in response["manifest"]["nodes"]})
+        self.assertEqual(self.export(response)["error"]["code"], "INCOMPLETE_COVERAGE")
+        self.assertEqual(list(self.target.iterdir()), [])
+
+    def test_deflate_trailing_payload_is_visible_and_never_exports(self) -> None:
+        compressed = BytesIO()
+        with ZipFile(compressed, "w", compression=ZIP_DEFLATED) as archive:
+            archive.writestr("[Content_Types].xml", TYPES)
+            archive.writestr("_rels/.rels", RELS)
+            archive.writestr("word/document.xml", BODY)
+        raw = append_deflate_trailer(
+            compressed.getvalue(), "word/document.xml", b"hidden@example.invalid"
+        )
+        # Python's standard ZIP reader ignores this after the valid DEFLATE
+        # stream; the format adapter must surface it as an opaque blocker.
+        with ZipFile(BytesIO(raw)) as archive:
+            self.assertEqual(archive.read("word/document.xml"), BODY)
+        self.source.write_bytes(raw)
+        response = self.analyze()
+        self.assertFalse(response["document"]["export_allowed"])
+        self.assertIn("ZIP_LAYOUT_UNINSPECTED", response["document"]["block_codes"])
+        self.assertEqual(self.export(response)["error"]["code"], "INCOMPLETE_COVERAGE")
+        self.assertEqual(list(self.target.iterdir()), [])
+
+    def test_unreviewed_zip_flags_block_export(self) -> None:
+        self.source.write_bytes(add_unknown_zip_flag(minimal_package(), "word/document.xml", 0x0800))
+        with ZipFile(self.source) as archive:
+            self.assertEqual(archive.read("word/document.xml"), BODY)
+        response = self.analyze()
+        self.assertFalse(response["document"]["export_allowed"])
+        self.assertIn("ZIP_LAYOUT_UNINSPECTED", response["document"]["block_codes"])
+        self.assertEqual(self.export(response)["error"]["code"], "INCOMPLETE_COVERAGE")
+
+    def test_nul_suffix_in_raw_zip_name_is_never_eligible(self) -> None:
+        raw = package_with_raw_nul_name_suffix()
+        with ZipFile(BytesIO(raw)) as archive:
+            self.assertEqual(archive.infolist()[-1].filename, "word/document.xml")
+            self.assertEqual(_zip_layout_block(raw, archive.infolist()), "ZIP_LAYOUT_UNINSPECTED")
+        self.source.write_bytes(raw)
+        response = self.analyze()
+        self.assertFalse(response.get("ok") and response.get("document", {}).get("export_allowed"))
+        if response.get("ok"):
+            self.assertEqual(self.export(response)["error"]["code"], "INCOMPLETE_COVERAGE")
+        self.assertEqual(list(self.target.iterdir()), [])
+
+    def test_layout_inflation_stops_at_aggregate_budget(self) -> None:
+        data = BytesIO()
+        rng = random.Random(991)
+        with ZipFile(data, "w", compression=ZIP_DEFLATED) as archive:
+            archive.writestr("[Content_Types].xml", TYPES)
+            archive.writestr("_rels/.rels", RELS)
+            archive.writestr("word/document.xml", BODY)
+            archive.writestr("opaque-a.bin", rng.randbytes(800_000))
+            archive.writestr("opaque-b.bin", rng.randbytes(800_000))
+        raw = data.getvalue()
+        with ZipFile(BytesIO(raw)) as archive:
+            with patch("neitra_engine.docx_minimal.MAX_TOTAL", 1_000_000):
+                with patch("neitra_engine.docx_minimal.zlib.decompressobj",
+                           wraps=zlib.decompressobj) as inflater:
+                    code = _zip_layout_block(raw, archive.infolist())
+        self.assertEqual(code, "ZIP_LAYOUT_UNINSPECTED")
+        # The three small package parts and the first 800 KiB entry are
+        # inflated; the second large entry is rejected from its declared size.
+        self.assertEqual(inflater.call_count, 4)
+
+
+if __name__ == "__main__":
+    unittest.main()

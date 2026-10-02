@@ -17,7 +17,14 @@ use tokio::{sync::Mutex as AsyncMutex, time::Instant};
 
 const MAX_FRAME: usize = 8 * 1024 * 1024;
 const MAX_PREVIEW: u64 = 1024 * 1024;
+const MAX_VERIFIED_OUTPUT: u64 = 12 * 1024 * 1024;
 const ENGINE_TIMEOUT: Duration = Duration::from_secs(60);
+const DOCX_INVENTORY_PROFILE: &str = "docx.inventory-only.v1";
+const DOCX_OUTPUT_PROFILE: &str = "docx.simple-main-text-to-txt.v1";
+const DOCX_LOSS_POLICY: &str = "docx-to-plain-text.v1";
+// Only the exact, loss-confirmed DOCX-to-TXT profile is allowed. The engine
+// independently rejects every uninspected ZIP part or unverified output.
+const DOCX_EXPORT_ENABLED: bool = true;
 
 #[derive(Default)]
 struct BridgeState {
@@ -34,19 +41,33 @@ struct Preview {
 }
 
 fn safe_error(code: &'static str, message: &'static str) -> Value {
-    json!({"v": 1, "ok": false, "error": {"code": code, "message": message}})
+    safe_error_version(1, code, message)
 }
 
-fn canonical_txt(path: &Path) -> Result<PathBuf, &'static str> {
+fn safe_error_version(version: u64, code: &'static str, message: &'static str) -> Value {
+    json!({"v": version, "ok": false, "error": {"code": code, "message": message}})
+}
+
+fn canonical_file(path: &Path) -> Result<PathBuf, &'static str> {
     let real = path.canonicalize().map_err(|_| "Файл недоступен.")?;
     if !real.is_file() {
         return Err("Выберите обычный файл.");
     }
-    if !real
-        .extension()
+    if !has_extension(&real, "txt") && !has_extension(&real, "docx") {
+        return Err("Сейчас поддерживаются только TXT UTF-8 и DOCX.");
+    }
+    Ok(real)
+}
+
+fn has_extension(path: &Path, expected: &str) -> bool {
+    path.extension()
         .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("txt"))
-    {
+        .is_some_and(|extension| extension.eq_ignore_ascii_case(expected))
+}
+
+fn canonical_txt(path: &Path) -> Result<PathBuf, &'static str> {
+    let real = canonical_file(path)?;
+    if !has_extension(&real, "txt") {
         return Err("Сейчас поддерживается только TXT UTF-8.");
     }
     Ok(real)
@@ -59,7 +80,7 @@ fn path_string(path: &Path) -> Result<String, &'static str> {
 }
 
 fn selected_path(path: &str, state: &BridgeState) -> Result<PathBuf, &'static str> {
-    let real = canonical_txt(Path::new(path))?;
+    let real = canonical_file(Path::new(path))?;
     let selected = state
         .selected_files
         .lock()
@@ -95,7 +116,7 @@ async fn select_files(
     let (sender, receiver) = tokio::sync::oneshot::channel();
     app.dialog()
         .file()
-        .add_filter("Текст UTF-8", &["txt"])
+        .add_filter("TXT UTF-8 и DOCX", &["txt", "docx"])
         .pick_files(move |paths| {
             let _ = sender.send(paths);
         });
@@ -107,7 +128,7 @@ async fn select_files(
     let mut chosen = Vec::new();
     for path in paths {
         let FilePath::Path(path) = path else { continue };
-        let real = canonical_txt(&path).map_err(str::to_owned)?;
+        let real = canonical_file(&path).map_err(str::to_owned)?;
         chosen.push(real);
     }
     let mut selected = state
@@ -163,6 +184,9 @@ async fn select_output_dir(
 #[tauri::command]
 async fn read_preview(path: String, state: State<'_, BridgeState>) -> Result<Preview, String> {
     let real = selected_path(&path, &state).map_err(str::to_owned)?;
+    if !has_extension(&real, "txt") {
+        return Err("Предпросмотр DOCX предоставляется результатом анализа.".to_owned());
+    }
     // Bound the read even when the file changes between metadata checks and opening.
     let file = File::open(&real).map_err(|_| "Файл недоступен.".to_owned())?;
     let mut bytes = Vec::new();
@@ -219,51 +243,128 @@ async fn read_verified_output(
     Ok(Preview { text, sha256: digest })
 }
 
+fn is_hex_sha256(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn verify_output_bytes(path: &Path) -> Result<String, &'static str> {
+    let file = File::open(path).map_err(|_| "OUTPUT_UNAVAILABLE")?;
+    let mut bytes = Vec::new();
+    file.take(MAX_VERIFIED_OUTPUT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "OUTPUT_UNAVAILABLE")?;
+    if bytes.len() as u64 > MAX_VERIFIED_OUTPUT {
+        return Err("OUTPUT_TOO_LARGE");
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| "OUTPUT_NOT_UTF8")?;
+    if text.chars().any(|ch| {
+        (ch < ' ' && !matches!(ch, '\t' | '\n' | '\r')) || ch == '\u{7f}'
+    }) {
+        return Err("OUTPUT_TEXT_INVALID");
+    }
+    Ok(format!("{:x}", Sha256::digest(&bytes)))
+}
+
 fn authorize_export(response: &Value, request: &Value, state: &BridgeState) -> Result<(), Value> {
+    let version = request.get("v").and_then(Value::as_u64).unwrap_or(1);
+    let error = |code, message| safe_error_version(version, code, message);
     let output = response
         .get("output")
         .and_then(Value::as_object)
-        .ok_or_else(|| safe_error("ENGINE_PROTOCOL", "Некорректный ответ ядра."))?;
-    if output.get("check").and_then(Value::as_str) != Some("passed") {
-        return Err(safe_error("ENGINE_PROTOCOL", "Результат не прошёл проверку."));
+        .ok_or_else(|| error("ENGINE_PROTOCOL", "Некорректный ответ ядра."))?;
+    if version == 1 {
+        if output.get("check").and_then(Value::as_str) != Some("passed") {
+            return Err(error("ENGINE_PROTOCOL", "Результат не прошёл проверку."));
+        }
+    } else {
+        if !exact_keys(output, &["path", "sha256", "profile", "check", "redacted", "kept"])
+            || output.get("profile").and_then(Value::as_str) != Some(DOCX_OUTPUT_PROFILE)
+            || output.get("profile") != request.get("output_profile")
+        {
+            return Err(error("ENGINE_PROTOCOL", "Некорректный профиль результата."));
+        }
+        let check = output
+            .get("check")
+            .and_then(Value::as_object)
+            .ok_or_else(|| error("ENGINE_PROTOCOL", "Некорректная проверка результата."))?;
+        if !exact_keys(check, &["status", "source_sha256", "output_sha256", "output_profile", "verifier", "reopened", "part_checks", "residual_findings", "declared_losses", "failure_codes"])
+            || check.get("status").and_then(Value::as_str) != Some("passed")
+            || check.get("reopened") != Some(&Value::Bool(true))
+            || check.get("source_sha256") != request.get("source_sha256")
+            || check.get("output_sha256") != output.get("sha256")
+            || check.get("output_profile") != request.get("output_profile")
+            || !check.get("verifier").and_then(Value::as_str).is_some_and(|value| !value.is_empty())
+            || !check.get("part_checks").and_then(Value::as_array).is_some_and(|value| !value.is_empty())
+            || !check.get("residual_findings").is_some_and(Value::is_u64)
+            || !check.get("declared_losses").and_then(Value::as_array).is_some_and(|losses| {
+                losses.len() == 1 && losses[0].as_str() == Some(DOCX_LOSS_POLICY)
+            })
+            || check.get("failure_codes").and_then(Value::as_array).is_none_or(|codes| !codes.is_empty())
+            || !output.get("redacted").is_some_and(Value::is_u64)
+            || !output.get("kept").is_some_and(Value::is_u64)
+        {
+            return Err(error("ENGINE_PROTOCOL", "Результат не прошёл проверку."));
+        }
+        for part in check.get("part_checks").and_then(Value::as_array).expect("checked above") {
+            let Some(part) = part.as_object() else {
+                return Err(error("ENGINE_PROTOCOL", "Некорректная проверка части."));
+            };
+            if !exact_keys(part, &["source_surface_id", "disposition", "output_surface_ids", "checks"])
+                || !part.get("source_surface_id").and_then(Value::as_str).is_some_and(|id| !id.is_empty())
+                || !matches!(part.get("disposition").and_then(Value::as_str), Some("retained_verified" | "replaced_verified" | "removed_by_declared_policy"))
+                || !part.get("output_surface_ids").and_then(Value::as_array).is_some_and(|ids| ids.iter().all(Value::is_string))
+                || !part.get("checks").and_then(Value::as_array).is_some_and(|checks| checks.iter().all(Value::is_string))
+            {
+                return Err(error("ENGINE_PROTOCOL", "Некорректная проверка части."));
+            }
+        }
     }
     let path = output
         .get("path")
         .and_then(Value::as_str)
-        .ok_or_else(|| safe_error("ENGINE_PROTOCOL", "Некорректный ответ ядра."))?;
+        .ok_or_else(|| error("ENGINE_PROTOCOL", "Некорректный ответ ядра."))?;
     let digest = output
         .get("sha256")
         .and_then(Value::as_str)
-        .filter(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .ok_or_else(|| safe_error("ENGINE_PROTOCOL", "Некорректный ответ ядра."))?;
+        .filter(|hash| is_hex_sha256(hash))
+        .ok_or_else(|| error("ENGINE_PROTOCOL", "Некорректный ответ ядра."))?;
     let real = canonical_txt(Path::new(path))
-        .map_err(|_| safe_error("OUTPUT_UNAVAILABLE", "Результат недоступен."))?;
+        .map_err(|_| error("OUTPUT_UNAVAILABLE", "Результат недоступен."))?;
     let directory = request
         .get("output_dir")
         .and_then(Value::as_str)
         .map(Path::new)
-        .ok_or_else(|| safe_error("ENGINE_PROTOCOL", "Некорректный ответ ядра."))?;
+        .ok_or_else(|| error("ENGINE_PROTOCOL", "Некорректный ответ ядра."))?;
     if real.parent() != Some(directory) {
-        return Err(safe_error("ENGINE_PROTOCOL", "Результат находится вне выбранной папки."));
+        return Err(error("ENGINE_PROTOCOL", "Результат находится вне выбранной папки."));
     }
     // Keep the same lock order as select_output_dir. A folder switch during
     // export revokes the old selection instead of restoring its authority.
     let selected = state
         .selected_output_dir
         .lock()
-        .map_err(|_| safe_error("ENGINE_PROTOCOL", "Папка результата недоступна."))?;
+        .map_err(|_| error("ENGINE_PROTOCOL", "Папка результата недоступна."))?;
     if selected.as_deref() != Some(directory) {
-        return Err(safe_error("OUTPUT_DIR_CHANGED", "Папка сохранения изменилась во время экспорта."));
+        return Err(error("OUTPUT_DIR_CHANGED", "Папка сохранения изменилась во время экспорта."));
+    }
+    // Authorize the canonical destination before opening it, then keep the
+    // folder selection stable while hashing the actual output bytes.
+    let expected_digest = digest.to_ascii_lowercase();
+    let actual_digest = verify_output_bytes(&real).map_err(|code| {
+        error(code, "Не удалось повторно открыть и проверить выходной TXT.")
+    })?;
+    if actual_digest != expected_digest {
+        return Err(error("OUTPUT_HASH_MISMATCH", "Хеш сохранённого результата не совпал."));
     }
     let mut outputs = state
         .verified_outputs
         .lock()
-        .map_err(|_| safe_error("ENGINE_PROTOCOL", "Список результатов недоступен."))?;
+        .map_err(|_| error("ENGINE_PROTOCOL", "Список результатов недоступен."))?;
     // Bound session authority, without persisting output paths or file content.
     if outputs.len() >= 128 {
         outputs.clear();
     }
-    outputs.insert(real, digest.to_ascii_lowercase());
+    outputs.insert(real, expected_digest);
     Ok(())
 }
 
@@ -271,10 +372,311 @@ fn exact_keys(object: &Map<String, Value>, keys: &[&str]) -> bool {
     object.len() == keys.len() && keys.iter().all(|key| object.contains_key(*key))
 }
 
+fn nonempty_string<'a>(object: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    object.get(key).and_then(Value::as_str).filter(|value| !value.is_empty())
+}
+
+fn is_docx_text_node_path(path: &str, structural_paths: &HashMap<String, (String, Option<String>)>) -> bool {
+    let Some((part_path, index_suffix)) = path.rsplit_once(":#w:t[") else { return false };
+    let Some(index) = index_suffix.strip_suffix(']') else { return false };
+    if index.is_empty() || !index.bytes().all(|byte| byte.is_ascii_digit())
+        || index.parse::<usize>().is_err()
+        || part_path != "/word/document.xml"
+    {
+        return false;
+    }
+    structural_paths.get(part_path)
+        .is_some_and(|(kind, detected_type)| kind == "zip_entry" && detected_type.as_deref() == Some("docx.body"))
+}
+
+fn valid_v2_analyze_response(fields: &Map<String, Value>) -> bool {
+    let Some(document) = fields.get("document").and_then(Value::as_object) else {
+        return false;
+    };
+    let Some(manifest) = fields.get("manifest").and_then(Value::as_object) else {
+        return false;
+    };
+    if !exact_keys(document, &["sha256", "size", "profile", "coverage", "export_allowed", "block_codes", "manifest_digest"])
+        || !document.get("sha256").and_then(Value::as_str).is_some_and(is_hex_sha256)
+        || !document.get("manifest_digest").and_then(Value::as_str).is_some_and(is_hex_sha256)
+        || !document.get("size").is_some_and(Value::is_u64)
+        || !document.get("export_allowed").is_some_and(Value::is_boolean)
+        || !exact_keys(manifest, &["schema", "root_id", "nodes"])
+        || manifest.get("schema") != Some(&json!(1))
+    {
+        return false;
+    }
+    let Some(coverage) = document.get("coverage").and_then(Value::as_str) else { return false };
+    let Some(export_allowed) = document.get("export_allowed").and_then(Value::as_bool) else { return false };
+    let Some(profile) = document.get("profile").and_then(Value::as_str) else { return false };
+    let Some(block_codes) = document.get("block_codes").and_then(Value::as_array) else { return false };
+    let Some(root_id) = manifest.get("root_id").and_then(Value::as_str) else { return false };
+    let Some(nodes) = manifest.get("nodes").and_then(Value::as_array) else { return false };
+    let Some(texts) = fields.get("texts").and_then(Value::as_array) else { return false };
+    let Some(spans) = fields.get("spans").and_then(Value::as_array) else { return false };
+    let Some(findings) = fields.get("findings").and_then(Value::as_array) else { return false };
+    let Some(uninspected) = fields.get("uninspected").and_then(Value::as_array) else { return false };
+    if !matches!(coverage, "complete" | "incomplete") || root_id.is_empty() || nodes.is_empty()
+        || !matches!(profile, DOCX_INVENTORY_PROFILE | DOCX_OUTPUT_PROFILE)
+        || block_codes.iter().any(|code| !code.is_string())
+    {
+        return false;
+    }
+    if export_allowed && (coverage != "complete" || !block_codes.is_empty() || !uninspected.is_empty()
+        || profile != DOCX_OUTPUT_PROFILE)
+    {
+        return false;
+    }
+    if !export_allowed && coverage == "complete" && profile != DOCX_OUTPUT_PROFILE {
+        return false;
+    }
+
+    let mut node_ids = HashSet::new();
+    let mut node_parents: HashMap<String, Option<String>> = HashMap::new();
+    let mut structural_paths: HashMap<String, (String, Option<String>)> = HashMap::new();
+    let mut link_targets = Vec::new();
+    for value in nodes {
+        let Some(node) = value.as_object() else { return false };
+        if !exact_keys(node, &["id", "parent_id", "structural_path", "ordinal", "kind", "declared_type", "detected_type", "size", "sha256", "visibility", "coverage", "extractor", "block_code", "links"])
+            || !node.get("ordinal").is_some_and(Value::is_u64)
+            || !node.get("size").is_some_and(|v| v.is_null() || v.is_u64())
+            || !node.get("sha256").is_some_and(|v| v.is_null() || v.as_str().is_some_and(is_hex_sha256))
+            || !["declared_type", "detected_type", "block_code"].iter().all(|k| node.get(*k).is_some_and(|v| v.is_null() || v.is_string()))
+            || !node.get("links").and_then(Value::as_array).is_some()
+            || !matches!(node.get("visibility").and_then(Value::as_str), Some("visible" | "hidden" | "metadata" | "unknown"))
+            || !matches!(node.get("coverage").and_then(Value::as_str), Some("inspected" | "opaque" | "unsupported" | "error"))
+        { return false; }
+        let Some(id) = nonempty_string(node, "id") else { return false };
+        let Some(path) = nonempty_string(node, "structural_path") else { return false };
+        let Some(kind) = nonempty_string(node, "kind") else { return false };
+        let detected_type = node.get("detected_type").and_then(Value::as_str).map(str::to_owned);
+        let Some(extractor) = nonempty_string(node, "extractor") else { return false };
+        let _ = extractor;
+        if !node_ids.insert(id.to_owned()) { return false; }
+        if structural_paths.insert(path.to_owned(), (kind.to_owned(), detected_type)).is_some() { return false; }
+        if id == root_id {
+            if !node.get("parent_id").is_some_and(Value::is_null) || kind != "container" { return false; }
+            node_parents.insert(id.to_owned(), None);
+        } else {
+            let Some(parent) = node.get("parent_id").and_then(Value::as_str) else { return false };
+            node_parents.insert(id.to_owned(), Some(parent.to_owned()));
+        }
+        for link_value in node.get("links").and_then(Value::as_array).expect("checked above") {
+            let Some(link) = link_value.as_object() else { return false };
+            if !exact_keys(link, &["target_id", "external_target", "status"])
+                || !link.get("target_id").is_some_and(|v| v.is_null() || v.as_str().is_some_and(|s| !s.is_empty()))
+                || !link.get("external_target").is_some_and(|v| v.is_null() || v.as_str().is_some_and(|s| !s.is_empty()))
+            { return false; }
+            match link.get("status").and_then(Value::as_str) {
+                Some("external") if link.get("target_id").is_some_and(Value::is_null)
+                    && link.get("external_target").and_then(Value::as_str).is_some() => {},
+                Some("resolved") if link.get("target_id").and_then(Value::as_str).is_some()
+                    && link.get("external_target").is_some_and(Value::is_null) => {
+                        link_targets.push(link.get("target_id").and_then(Value::as_str).unwrap_or_default().to_owned());
+                    },
+                Some("unresolved") if link.get("target_id").is_some_and(Value::is_null)
+                    && link.get("external_target").is_some_and(Value::is_null) => {},
+                _ => return false,
+            }
+        }
+    }
+    if !node_ids.contains(root_id) || node_parents.values().flatten().any(|parent| !node_ids.contains(parent))
+        || link_targets.iter().any(|target| !node_ids.contains(target))
+    { return false; }
+    // Require every node to reach the declared root. This rejects self-parent
+    // links and any detached cycle without relying on input order.
+    for id in &node_ids {
+        let mut current = id.as_str();
+        let mut visited = HashSet::new();
+        while current != root_id {
+            if !visited.insert(current) { return false; }
+            let Some(parent) = node_parents.get(current).and_then(Option::as_deref) else { return false };
+            current = parent;
+        }
+    }
+
+    let mut text_data: HashMap<String, (&str, String, usize)> = HashMap::new();
+    for value in texts {
+        let Some(text) = value.as_object() else { return false };
+        if !exact_keys(text, &["id", "surface_id", "text"]) { return false; }
+        let Some(id) = nonempty_string(text, "id") else { return false };
+        let Some(surface) = nonempty_string(text, "surface_id") else { return false };
+        let Some(content) = text.get("text").and_then(Value::as_str) else { return false };
+        if !node_ids.contains(surface) || text_data.insert(id.to_owned(), (content, surface.to_owned(), content.chars().count())).is_some() { return false; }
+    }
+
+    let mut span_data: HashMap<String, (String, String, usize, usize)> = HashMap::new();
+    let mut span_byte_ranges: HashMap<String, (Option<usize>, Option<usize>)> = HashMap::new();
+    let mut requested_boundaries: HashMap<String, Vec<(usize, String, bool)>> = HashMap::new();
+    for value in spans {
+        let Some(span) = value.as_object() else { return false };
+        if !exact_keys(span, &["id", "surface_id", "channel", "logical_text_id", "start", "end", "source_ranges", "location", "normalization_version"])
+            || !span.get("start").is_some_and(Value::is_u64) || !span.get("end").is_some_and(Value::is_u64)
+        { return false; }
+        let Some(id) = nonempty_string(span, "id") else { return false };
+        let Some(surface) = nonempty_string(span, "surface_id") else { return false };
+        let Some(logical_id) = nonempty_string(span, "logical_text_id") else { return false };
+        let Some(channel) = nonempty_string(span, "channel") else { return false };
+        let Some(norm) = nonempty_string(span, "normalization_version") else { return false };
+        let Some((_, text_surface, text_len)) = text_data.get(logical_id) else { return false };
+        let start = span.get("start").and_then(Value::as_u64).unwrap_or(u64::MAX) as usize;
+        let end = span.get("end").and_then(Value::as_u64).unwrap_or(u64::MAX) as usize;
+        if surface != text_surface || start >= end || end > *text_len || channel != "native_text" || norm != "identity.v1" { return false; }
+        let Some(ranges) = span.get("source_ranges").and_then(Value::as_array) else { return false };
+        if ranges.is_empty() { return false; }
+        for range_value in ranges {
+            let Some(range) = range_value.as_object() else { return false };
+            if !exact_keys(range, &["node_path", "start", "end"])
+                || !nonempty_string(range, "node_path").is_some_and(|path| is_docx_text_node_path(path, &structural_paths))
+                || !range.get("start").and_then(Value::as_u64).is_some()
+                || !range.get("end").and_then(Value::as_u64).is_some_and(|e| e > range.get("start").and_then(Value::as_u64).unwrap_or(u64::MAX))
+            { return false; }
+        }
+        let Some(location) = span.get("location").and_then(Value::as_object) else { return false };
+        if !matches!(location.get("type").and_then(Value::as_str), Some("docx_xml")) { return false; }
+        let owned_id = id.to_owned();
+        let owned_logical_id = logical_id.to_owned();
+        if span_data.insert(owned_id.clone(), (owned_logical_id.clone(), surface.to_owned(), start, end)).is_some() { return false; }
+        if span_byte_ranges.insert(owned_id.clone(), (None, None)).is_some() { return false; }
+        let endpoints = requested_boundaries.entry(owned_logical_id).or_default();
+        endpoints.push((start, owned_id.clone(), false));
+        endpoints.push((end, owned_id, true));
+    }
+
+    // Translate only the requested code-point boundaries in one pass per
+    // logical text; repeated `.chars().skip(offset)` would be quadratic for a
+    // document with many findings.
+    for (logical_id, (content, _, text_length)) in &text_data {
+        let Some(mut endpoints) = requested_boundaries.remove(logical_id) else { continue };
+        endpoints.sort_unstable_by_key(|(position, _, _)| *position);
+        let mut next = 0;
+        for (char_position, (byte_position, _)) in content.char_indices().enumerate() {
+            while next < endpoints.len() && endpoints[next].0 == char_position {
+                let (_, span_id, is_end) = &endpoints[next];
+                let Some(range) = span_byte_ranges.get_mut(span_id) else { return false };
+                if *is_end { range.1 = Some(byte_position); } else { range.0 = Some(byte_position); }
+                next += 1;
+            }
+        }
+        while next < endpoints.len() && endpoints[next].0 == *text_length {
+            let (_, span_id, is_end) = &endpoints[next];
+            let Some(range) = span_byte_ranges.get_mut(span_id) else { return false };
+            if *is_end { range.1 = Some(content.len()); } else { range.0 = Some(content.len()); }
+            next += 1;
+        }
+        if next != endpoints.len() { return false; }
+    }
+    if !requested_boundaries.is_empty() || span_byte_ranges.values().any(|(start, end)| start.is_none() || end.is_none()) { return false; }
+
+    let mut finding_ids = HashSet::new();
+    let mut referenced_spans = HashSet::new();
+    for value in findings {
+        let Some(finding) = value.as_object() else { return false };
+        if !exact_keys(finding, &["id", "category", "span_ids", "confidence", "reason", "origin", "value", "context"]) { return false; }
+        let Some(id) = nonempty_string(finding, "id") else { return false };
+        let Some(category) = nonempty_string(finding, "category") else { return false };
+        let Some(confidence) = finding.get("confidence").and_then(Value::as_str) else { return false };
+        let Some(value_text) = finding.get("value").and_then(Value::as_str) else { return false };
+        let Some(context) = finding.get("context").and_then(Value::as_str) else { return false };
+        if !finding_ids.insert(id.to_owned())
+            || !matches!(category, "email" | "phone" | "inn" | "snils" | "person")
+            || !matches!(confidence, "certain" | "possible")
+            || !nonempty_string(finding, "reason").is_some()
+            || !nonempty_string(finding, "origin").is_some()
+            || context.chars().count() > 100
+        { return false; }
+        let Some(ids) = finding.get("span_ids").and_then(Value::as_array) else { return false };
+        if ids.len() != 1 { return false; }
+        let Some(span_id) = ids[0].as_str() else { return false };
+        let Some((logical_id, surface, start, end)) = span_data.get(span_id) else { return false };
+        if !referenced_spans.insert(span_id.to_owned()) { return false; }
+        let Some((content, text_surface, _)) = text_data.get(logical_id) else { return false };
+        let Some((Some(start_byte), Some(end_byte))) = span_byte_ranges.get(span_id) else { return false };
+        if surface != text_surface || content.get(*start_byte..*end_byte) != Some(value_text) { return false; }
+    }
+    if referenced_spans.len() != span_data.len() { return false; }
+
+    for value in uninspected {
+        let Some(entry) = value.as_object() else { return false };
+        if !exact_keys(entry, &["surface_id", "code"])
+            || !entry.get("surface_id").and_then(Value::as_str).is_some_and(|id| node_ids.contains(id))
+            || !nonempty_string(entry, "code").is_some()
+        { return false; }
+    }
+    true
+}
+
+fn validate_v2_request(object: &mut Map<String, Value>, state: &BridgeState) -> Result<(), Value> {
+    let error = |code, message| safe_error_version(2, code, message);
+    let operation = match object.get("op").and_then(Value::as_str) {
+        Some("analyze") if exact_keys(object, &["v", "op", "path"]) => "analyze",
+        Some("export") if exact_keys(object, &["v", "op", "path", "source_sha256", "manifest_digest", "output_dir", "output_profile", "accepted_loss_policy", "decisions"]) => "export",
+        Some("analyze" | "export") => return Err(error("INVALID_REQUEST", "Некорректные поля запроса.")),
+        _ => return Err(error("INVALID_REQUEST", "Операция не поддерживается.")),
+    };
+    let path = object
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| error("INVALID_REQUEST", "Некорректный путь к файлу."))?;
+    let real = selected_path(path, state)
+        .map_err(|_| error("FILE_NOT_SELECTED", "Выберите файл через диалог приложения."))?;
+    if !has_extension(&real, "docx") {
+        return Err(error("UNSUPPORTED_PROFILE", "Эта версия запроса предназначена для DOCX."));
+    }
+    object.insert(
+        "path".into(),
+        Value::String(path_string(&real).map_err(|_| error("INVALID_REQUEST", "Некорректный путь к файлу."))?),
+    );
+    if operation == "export" {
+        if !object.get("source_sha256").and_then(Value::as_str).is_some_and(is_hex_sha256)
+            || !object.get("manifest_digest").and_then(Value::as_str).is_some_and(is_hex_sha256)
+            || object.get("output_profile").and_then(Value::as_str) != Some(DOCX_OUTPUT_PROFILE)
+            || object.get("accepted_loss_policy").and_then(Value::as_str) != Some(DOCX_LOSS_POLICY)
+        {
+            return Err(error("INVALID_REQUEST", "Некорректный профиль экспорта или отпечаток."));
+        }
+        let directory = object
+            .get("output_dir")
+            .and_then(Value::as_str)
+            .ok_or_else(|| error("INVALID_REQUEST", "Некорректная папка сохранения."))?;
+        let real = selected_dir(directory, state)
+            .map_err(|_| error("OUTPUT_DIR_NOT_SELECTED", "Выберите папку через диалог приложения."))?;
+        object.insert(
+            "output_dir".into(),
+            Value::String(path_string(&real).map_err(|_| error("INVALID_REQUEST", "Некорректная папка сохранения."))?),
+        );
+        let decisions = object
+            .get("decisions")
+            .and_then(Value::as_array)
+            .ok_or_else(|| error("INVALID_REQUEST", "Некорректный список решений."))?;
+        let mut ids = HashSet::new();
+        for decision in decisions {
+            let Some(item) = decision.as_object() else {
+                return Err(error("INVALID_REQUEST", "Некорректный список решений."));
+            };
+            let id = item.get("id").and_then(Value::as_str).unwrap_or("");
+            if !exact_keys(item, &["id", "action"])
+                || id.is_empty()
+                || !ids.insert(id)
+                || !matches!(item.get("action").and_then(Value::as_str), Some("redact" | "keep"))
+            {
+                return Err(error("INVALID_REQUEST", "Некорректный список решений."));
+            }
+        }
+        if !DOCX_EXPORT_ENABLED {
+            return Err(error("UNSUPPORTED_PROFILE", "Экспорт DOCX ожидает проверки ядра."));
+        }
+    }
+    Ok(())
+}
+
 fn validate_request(request: &mut Value, state: &BridgeState) -> Result<(), Value> {
     let Some(object) = request.as_object_mut() else {
         return Err(safe_error("BAD_REQUEST", "Некорректный запрос."));
     };
+    if object.get("v") == Some(&json!(2)) {
+        return validate_v2_request(object, state);
+    }
     if object.get("v") != Some(&json!(1)) {
         return Err(safe_error("UNSUPPORTED_VERSION", "Версия запроса не поддерживается."));
     }
@@ -294,6 +696,9 @@ fn validate_request(request: &mut Value, state: &BridgeState) -> Result<(), Valu
     };
     let real = selected_path(path, state)
         .map_err(|_| safe_error("FILE_NOT_SELECTED", "Выберите файл через диалог приложения."))?;
+    if !has_extension(&real, "txt") {
+        return Err(safe_error("UNSUPPORTED_PROFILE", "Версия 1 поддерживает только TXT UTF-8."));
+    }
     object.insert(
         "path".into(),
         Value::String(path_string(&real).map_err(|_| {
@@ -338,10 +743,12 @@ fn validate_request(request: &mut Value, state: &BridgeState) -> Result<(), Valu
 }
 
 async fn send_to_sidecar(app: &AppHandle, request: &Value) -> Result<Value, Value> {
+    let version = request.get("v").and_then(Value::as_u64).unwrap_or(1);
+    let error = |code, message| safe_error_version(version, code, message);
     let payload = serde_json::to_vec(request)
-        .map_err(|_| safe_error("BAD_REQUEST", "Некорректный запрос."))?;
+        .map_err(|_| error("BAD_REQUEST", "Некорректный запрос."))?;
     if payload.is_empty() || payload.len() > MAX_FRAME {
-        return Err(safe_error("FRAME_TOO_LARGE", "Запрос превышает допустимый размер."));
+        return Err(error("FRAME_TOO_LARGE", "Запрос превышает допустимый размер."));
     }
     let mut frame = Vec::with_capacity(4 + payload.len());
     frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
@@ -350,14 +757,14 @@ async fn send_to_sidecar(app: &AppHandle, request: &Value) -> Result<Value, Valu
     let command = app
         .shell()
         .sidecar("neitra-engine")
-        .map_err(|_| safe_error("ENGINE_UNAVAILABLE", "Ядро обработки недоступно."))?
+        .map_err(|_| error("ENGINE_UNAVAILABLE", "Ядро обработки недоступно."))?
         .set_raw_out(true);
     let (mut events, mut child) = command
         .spawn()
-        .map_err(|_| safe_error("ENGINE_UNAVAILABLE", "Ядро обработки недоступно."))?;
+        .map_err(|_| error("ENGINE_UNAVAILABLE", "Ядро обработки недоступно."))?;
     if child.write(&frame).is_err() {
         let _ = child.kill();
-        return Err(safe_error("ENGINE_IO", "Не удалось передать задание ядру."));
+        return Err(error("ENGINE_IO", "Не удалось передать задание ядру."));
     }
     let mut output = Vec::new();
     let mut exit_code = None;
@@ -367,21 +774,21 @@ async fn send_to_sidecar(app: &AppHandle, request: &Value) -> Result<Value, Valu
             Ok(event) => event,
             Err(_) => {
                 let _ = child.kill();
-                return Err(safe_error("ENGINE_TIMEOUT", "Превышено время обработки файла."));
+                return Err(error("ENGINE_TIMEOUT", "Превышено время обработки файла."));
             }
         };
         match event {
             Some(CommandEvent::Stdout(bytes)) => {
                 if output.len().saturating_add(bytes.len()) > MAX_FRAME + 4 {
                     let _ = child.kill();
-                    return Err(safe_error("ENGINE_PROTOCOL", "Ответ ядра превышает предел."));
+                    return Err(error("ENGINE_PROTOCOL", "Ответ ядра превышает предел."));
                 }
                 output.extend_from_slice(&bytes);
                 if output.len() >= 4 {
                     let declared = u32::from_be_bytes(output[..4].try_into().expect("four bytes")) as usize;
                     if declared == 0 || declared > MAX_FRAME || output.len() > declared + 4 {
                         let _ = child.kill();
-                        return Err(safe_error("ENGINE_PROTOCOL", "Некорректный ответ ядра."));
+                        return Err(error("ENGINE_PROTOCOL", "Некорректный ответ ядра."));
                     }
                 }
             }
@@ -391,23 +798,43 @@ async fn send_to_sidecar(app: &AppHandle, request: &Value) -> Result<Value, Valu
             Some(CommandEvent::Terminated(status)) => exit_code = status.code,
             Some(CommandEvent::Error(_)) => {
                 let _ = child.kill();
-                return Err(safe_error("ENGINE_IO", "Сбой обмена с ядром."));
+                return Err(error("ENGINE_IO", "Сбой обмена с ядром."));
             }
             None => break,
             Some(_) => {}
         }
     }
     if exit_code != Some(0) || output.len() < 4 {
-        return Err(safe_error("ENGINE_IO", "Ядро не завершило обработку."));
+        return Err(error("ENGINE_IO", "Ядро не завершило обработку."));
     }
     let declared = u32::from_be_bytes(output[..4].try_into().expect("four bytes")) as usize;
     if declared == 0 || declared > MAX_FRAME || declared + 4 != output.len() {
-        return Err(safe_error("ENGINE_PROTOCOL", "Некорректный ответ ядра."));
+        return Err(error("ENGINE_PROTOCOL", "Некорректный ответ ядра."));
     }
     let response: Value = serde_json::from_slice(&output[4..])
-        .map_err(|_| safe_error("ENGINE_PROTOCOL", "Некорректный ответ ядра."))?;
-    if response.get("v") != Some(&json!(1)) || !response.get("ok").is_some_and(Value::is_boolean) {
-        return Err(safe_error("ENGINE_PROTOCOL", "Некорректный ответ ядра."));
+        .map_err(|_| error("ENGINE_PROTOCOL", "Некорректный ответ ядра."))?;
+    if response.get("v") != request.get("v") || !response.get("ok").is_some_and(Value::is_boolean) {
+        return Err(error("ENGINE_PROTOCOL", "Некорректный ответ ядра."));
+    }
+    if version == 2 {
+        let Some(fields) = response.as_object() else {
+            return Err(error("ENGINE_PROTOCOL", "Некорректный ответ ядра."));
+        };
+        let shape_ok = match (request.get("op").and_then(Value::as_str), response.get("ok")) {
+            (_, Some(Value::Bool(false))) => exact_keys(fields, &["v", "ok", "error"])
+                && fields.get("error").and_then(Value::as_object).is_some_and(|e| {
+                    exact_keys(e, &["code", "message"])
+                        && e.get("code").and_then(Value::as_str).is_some_and(|v| !v.is_empty())
+                        && e.get("message").and_then(Value::as_str).is_some()
+                }),
+            (Some("analyze"), Some(Value::Bool(true))) => exact_keys(fields, &["v", "ok", "document", "manifest", "texts", "spans", "findings", "uninspected"])
+                && valid_v2_analyze_response(fields),
+            (Some("export"), Some(Value::Bool(true))) => exact_keys(fields, &["v", "ok", "output"]),
+            _ => false,
+        };
+        if !shape_ok {
+            return Err(error("ENGINE_PROTOCOL", "Некорректный ответ ядра."));
+        }
     }
     Ok(response)
 }
@@ -450,4 +877,215 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("Не удалось запустить Нейтру");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        authorize_export, valid_v2_analyze_response, verify_output_bytes, BridgeState,
+        MAX_VERIFIED_OUTPUT,
+    };
+    use serde_json::{json, Map, Value};
+    use sha2::{Digest, Sha256};
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock")
+                .as_nanos();
+            let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "neitra-bridge-test-{}-{stamp}-{sequence}",
+                std::process::id()
+            ));
+            fs::create_dir(&path).expect("create test directory");
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn response() -> Map<String, Value> {
+        json!({
+            "document": {
+                "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "size": 3,
+                "profile": "docx.simple-main-text-to-txt.v1",
+                "coverage": "complete",
+                "export_allowed": true,
+                "block_codes": [],
+                "manifest_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            },
+            "manifest": {
+                "schema": 1,
+                "root_id": "root",
+                "nodes": [
+                    {
+                        "id": "root", "parent_id": null, "structural_path": "/", "ordinal": 0,
+                        "kind": "container", "declared_type": "docx", "detected_type": "opc.docx",
+                        "size": 3, "sha256": null, "visibility": "unknown", "coverage": "inspected",
+                        "extractor": "docx.inventory-gate.v1", "block_code": null, "links": []
+                    },
+                    {
+                        "id": "body", "parent_id": "root", "structural_path": "/word/document.xml", "ordinal": 0,
+                        "kind": "zip_entry", "declared_type": null, "detected_type": "docx.body",
+                        "size": 3, "sha256": null, "visibility": "visible", "coverage": "inspected",
+                        "extractor": "docx.inventory-gate.v1", "block_code": null, "links": []
+                    }
+                ]
+            },
+            "texts": [{"id": "main-text", "surface_id": "body", "text": "abc"}],
+            "spans": [{
+                "id": "span-0", "surface_id": "body", "channel": "native_text",
+                "logical_text_id": "main-text", "start": 0, "end": 3,
+                "source_ranges": [{"node_path": "/word/document.xml:#w:t[0]", "start": 0, "end": 3}],
+                "location": {"type": "docx_xml"}, "normalization_version": "identity.v1"
+            }],
+            "findings": [{
+                "id": "finding-0", "category": "email", "span_ids": ["span-0"],
+                "confidence": "possible", "reason": "email.syntax.v1", "origin": "rules.v1",
+                "value": "abc", "context": "abc"
+            }],
+            "uninspected": []
+        }).as_object().expect("object").clone()
+    }
+
+    fn manifest_node(id: &str, parent: &str, path: &str) -> Value {
+        json!({
+            "id": id, "parent_id": parent, "structural_path": path, "ordinal": 0,
+            "kind": "zip_entry", "declared_type": null, "detected_type": "docx.unknown",
+            "size": 1, "sha256": null, "visibility": "unknown", "coverage": "opaque",
+            "extractor": "docx.inventory-gate.v1", "block_code": "UNINSPECTED", "links": []
+        })
+    }
+
+    #[test]
+    fn v2_accepts_consistent_analyze_envelope() {
+        assert!(valid_v2_analyze_response(&response()));
+    }
+
+    #[test]
+    fn v2_rejects_export_for_incomplete_coverage() {
+        let mut value = response();
+        let document = value.get_mut("document").and_then(Value::as_object_mut).expect("document");
+        document.insert("coverage".into(), Value::String("incomplete".into()));
+        assert!(!valid_v2_analyze_response(&value));
+    }
+
+    #[test]
+    fn v2_rejects_dangling_finding_span_reference() {
+        let mut value = response();
+        value.get_mut("findings").and_then(Value::as_array_mut).expect("findings")[0]
+            .as_object_mut().expect("finding")
+            .insert("span_ids".into(), json!(["missing-span"]));
+        assert!(!valid_v2_analyze_response(&value));
+    }
+
+    #[test]
+    fn v2_rejects_self_parent_manifest_node() {
+        let mut value = response();
+        value["manifest"]["nodes"].as_array_mut().expect("nodes")
+            .push(manifest_node("self", "self", "/self"));
+        assert!(!valid_v2_analyze_response(&value));
+    }
+
+    #[test]
+    fn v2_rejects_disconnected_parent_cycle() {
+        let mut value = response();
+        let nodes = value["manifest"]["nodes"].as_array_mut().expect("nodes");
+        nodes.push(manifest_node("cycle-a", "cycle-b", "/cycle-a"));
+        nodes.push(manifest_node("cycle-b", "cycle-a", "/cycle-b"));
+        assert!(!valid_v2_analyze_response(&value));
+    }
+
+    #[test]
+    fn v2_rejects_duplicate_structural_path() {
+        let mut value = response();
+        value["manifest"]["nodes"].as_array_mut().expect("nodes")
+            .push(manifest_node("duplicate-body", "root", "/word/document.xml"));
+        assert!(!valid_v2_analyze_response(&value));
+    }
+
+    #[test]
+    fn v2_rejects_source_range_for_unknown_manifest_node() {
+        let mut value = response();
+        value["spans"][0]["source_ranges"][0]["node_path"] =
+            Value::String("/word/other.xml:#w:t[0]".into());
+        assert!(!valid_v2_analyze_response(&value));
+    }
+
+    #[test]
+    fn verified_output_returns_sha256_of_reopened_bytes() {
+        let dir = TestDir::new();
+        let path = dir.0.join("verified.txt");
+        let bytes = "Проверенный текст\n".as_bytes();
+        fs::write(&path, bytes).expect("write test output");
+
+        let expected = format!("{:x}", Sha256::digest(bytes));
+        assert_eq!(verify_output_bytes(&path).expect("valid UTF-8 output"), expected);
+    }
+
+    #[test]
+    fn authorize_export_rejects_digest_mismatch_without_granting_read_access() {
+        let dir = TestDir::new();
+        let output_dir = dir.0.canonicalize().expect("canonical test directory");
+        let path = output_dir.join("mismatch.txt");
+        fs::write(&path, b"actual result\n").expect("write test output");
+
+        let state = BridgeState::default();
+        *state.selected_output_dir.lock().expect("output directory lock") = Some(output_dir.clone());
+        let request = json!({"v": 1, "output_dir": output_dir.to_str().expect("UTF-8 path")});
+        let response = json!({"output": {
+            "path": path.to_str().expect("UTF-8 path"),
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "check": "passed"
+        }});
+
+        let error = authorize_export(&response, &request, &state).expect_err("digest mismatch must fail");
+        assert_eq!(error["error"]["code"], "OUTPUT_HASH_MISMATCH");
+        assert!(state.verified_outputs.lock().expect("verified outputs lock").is_empty());
+    }
+
+    #[test]
+    fn verified_output_rejects_malformed_utf8() {
+        let dir = TestDir::new();
+        let path = dir.0.join("invalid-utf8.txt");
+        fs::write(&path, [0xff, 0xfe]).expect("write malformed UTF-8");
+
+        assert_eq!(verify_output_bytes(&path), Err("OUTPUT_NOT_UTF8"));
+    }
+
+    #[test]
+    fn verified_output_rejects_forbidden_control_character() {
+        let dir = TestDir::new();
+        let path = dir.0.join("control.txt");
+        fs::write(&path, b"before\x01after").expect("write control character");
+
+        assert_eq!(verify_output_bytes(&path), Err("OUTPUT_TEXT_INVALID"));
+    }
+
+    #[test]
+    fn verified_output_rejects_file_above_limit() {
+        let dir = TestDir::new();
+        let path = dir.0.join("oversized.txt");
+        let file = fs::File::create(&path).expect("create oversized output");
+        file.set_len(MAX_VERIFIED_OUTPUT + 1).expect("extend oversized output");
+
+        assert_eq!(verify_output_bytes(&path), Err("OUTPUT_TOO_LARGE"));
+    }
 }

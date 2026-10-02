@@ -1,5 +1,6 @@
 # Verify the actual NSIS installation on a disposable Windows CI runner.
-# This checks installed files and the sidecar, not the desktop UI or offline setup.
+# This checks installed files, shortcuts and the sidecar. A CI runner with
+# WebView2 already present does not prove installation without that runtime.
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -7,6 +8,47 @@ $ErrorActionPreference = 'Stop'
 $config = Get-Content -LiteralPath 'src-tauri/tauri.conf.json' -Raw | ConvertFrom-Json
 if ($config.bundle.windows.nsis.installMode -ne 'currentUser') {
     throw 'The installer smoke test expects the currentUser NSIS install mode.'
+}
+if ($config.bundle.windows.webviewInstallMode.type -ne 'offlineInstaller') {
+    throw 'The installer smoke test expects the bundled offline WebView2 installer.'
+}
+
+$programsDir = [Environment]::GetFolderPath('Programs')
+$desktopDir = [Environment]::GetFolderPath('DesktopDirectory')
+$shortcutName = "$($config.productName).lnk"
+
+function Get-NeitraStartShortcuts {
+    if (Test-Path -LiteralPath $programsDir) {
+        Get-ChildItem -LiteralPath $programsDir -Filter $shortcutName -File -Recurse
+    }
+}
+
+function Get-NeitraDesktopShortcuts {
+    if (Test-Path -LiteralPath $desktopDir) {
+        Get-ChildItem -LiteralPath $desktopDir -Filter $shortcutName -File
+    }
+}
+
+function Get-NeitraShortcuts {
+    Get-NeitraStartShortcuts
+    Get-NeitraDesktopShortcuts
+}
+
+function Assert-NeitraShortcuts([string]$mainExe) {
+    $startShortcuts = @(Get-NeitraStartShortcuts)
+    if ($startShortcuts.Count -ne 1) {
+        throw "Expected one per-user Start menu shortcut; found $($startShortcuts.Count)."
+    }
+    # Desktop shortcut is checked when present. The interactive installer lets
+    # the user choose it, while silent-mode behavior can vary by Tauri version.
+    $shortcuts = @(Get-NeitraShortcuts)
+    $shell = New-Object -ComObject WScript.Shell
+    foreach ($shortcut in $shortcuts) {
+        $target = $shell.CreateShortcut($shortcut.FullName).TargetPath
+        if (-not [string]::Equals($target, $mainExe, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Shortcut $($shortcut.FullName) targets $target instead of $mainExe"
+        }
+    }
 }
 
 $uninstallRoot = 'Registry::HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Uninstall'
@@ -31,6 +73,9 @@ function Get-NeitraInstallEntries {
 
 if (@(Get-NeitraInstallEntries).Count -ne 0) {
     throw 'The CI runner already has this application version installed.'
+}
+if (@(Get-NeitraShortcuts).Count -ne 0) {
+    throw 'The CI runner already has shortcuts with this product name.'
 }
 
 $installers = @(Get-ChildItem -LiteralPath 'src-tauri/target/release/bundle/nsis' -Filter '*-setup.exe' -File)
@@ -74,6 +119,7 @@ try {
     if (-not (Test-Path -LiteralPath $installedRuntime -PathType Container)) {
         throw "The installed package is missing $installedRuntime"
     }
+    Assert-NeitraShortcuts $mainExe
 
     $stagedSidecar = 'src-tauri/binaries/neitra-engine-x86_64-pc-windows-msvc.exe'
     if ((Get-FileHash -LiteralPath $stagedSidecar -Algorithm SHA256).Hash -ne
@@ -116,15 +162,17 @@ finally {
             for ($attempt = 0; $attempt -lt 30; $attempt++) {
                 if (@(Get-NeitraInstallEntries).Count -eq 0 -and
                     -not (Test-Path -LiteralPath (Join-Path $installDir 'neitra.exe')) -and
-                    -not (Test-Path -LiteralPath (Join-Path $installDir 'neitra-engine.exe'))) {
+                    -not (Test-Path -LiteralPath (Join-Path $installDir 'neitra-engine.exe')) -and
+                    @(Get-NeitraShortcuts).Count -eq 0) {
                     break
                 }
                 Start-Sleep -Seconds 1
             }
             if (@(Get-NeitraInstallEntries).Count -ne 0 -or
                 (Test-Path -LiteralPath (Join-Path $installDir 'neitra.exe')) -or
-                (Test-Path -LiteralPath (Join-Path $installDir 'neitra-engine.exe'))) {
-                throw 'Silent NSIS uninstallation left its registry entry or application executables.'
+                (Test-Path -LiteralPath (Join-Path $installDir 'neitra-engine.exe')) -or
+                @(Get-NeitraShortcuts).Count -ne 0) {
+                throw 'Silent NSIS uninstallation left its registry entry, executables or shortcuts.'
             }
             Write-Host 'Silent NSIS uninstallation verified.'
         }

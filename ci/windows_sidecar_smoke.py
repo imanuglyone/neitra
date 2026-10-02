@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+from io import BytesIO
 from pathlib import Path
 import struct
 import subprocess
 import sys
 import tempfile
+from zipfile import ZIP_DEFLATED, ZipFile
 
 
 def request(executable: Path, payload: dict) -> dict:
@@ -23,9 +26,41 @@ def request(executable: Path, payload: dict) -> dict:
     if length == 0 or length > 8 * 1024 * 1024 or len(data) != length + 4:
         raise AssertionError("Sidecar returned an invalid frame")
     result = json.loads(data[4:])
-    if result.get("v") != 1:
-        raise AssertionError("Unsupported sidecar response")
+    if result.get("v") != payload.get("v") or not isinstance(result.get("ok"), bool):
+        raise AssertionError("Sidecar returned a different protocol version or result shape")
     return result
+
+
+def synthetic_docx(*, orphan: bool) -> bytes:
+    """A minimal OPC package; an optional unreferenced part forbids export."""
+    content_types = (
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        b'<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        b'<Default Extension="xml" ContentType="application/xml"/>'
+        b'<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+        b'</Types>'
+    )
+    relationships = (
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        b'<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>'
+        b'</Relationships>'
+    )
+    document = (
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        b'<w:body><w:p><w:r><w:t>Contact: demo@example.test</w:t></w:r></w:p></w:body>'
+        b'</w:document>'
+    )
+    output = BytesIO()
+    with ZipFile(output, "w", ZIP_DEFLATED) as archive:
+        archive.writestr("[Content_Types].xml", content_types)
+        archive.writestr("_rels/.rels", relationships)
+        archive.writestr("word/document.xml", document)
+        if orphan:
+            archive.writestr("orphan.txt", b"unreferenced synthetic@example.test")
+    return output.getvalue()
 
 
 def main() -> None:
@@ -63,7 +98,73 @@ def main() -> None:
             raise AssertionError("Selected values remained in output")
         if output.count("[СКРЫТО]") != 2:
             raise AssertionError("Unexpected output replacements")
-    print("Frozen Windows sidecar: analyze/export/reopen smoke passed")
+
+        source_docx = folder / "Составной документ.docx"
+        original_docx = synthetic_docx(orphan=True)
+        source_docx.write_bytes(original_docx)
+        analysis_v2 = request(executable, {"v": 2, "op": "analyze", "path": str(source_docx)})
+        if not analysis_v2.get("ok"):
+            raise AssertionError(f"DOCX analyze failed: {analysis_v2.get('error', {}).get('code')}")
+        document_v2 = analysis_v2["document"]
+        if (document_v2.get("sha256") != hashlib.sha256(original_docx).hexdigest()
+                or document_v2.get("coverage") != "incomplete"
+                or document_v2.get("export_allowed") is not False
+                or not document_v2.get("block_codes")
+                or not analysis_v2.get("uninspected")):
+            raise AssertionError("DOCX trap did not report incomplete, blocked coverage")
+        if not any(node.get("structural_path") == "/orphan.txt"
+                   for node in analysis_v2["manifest"]["nodes"]):
+            raise AssertionError("DOCX orphan part was omitted from inventory")
+
+        docx_output = folder / "docx-output"
+        docx_output.mkdir()
+        denied = request(executable, {
+            "v": 2,
+            "op": "export",
+            "path": str(source_docx),
+            "source_sha256": document_v2["sha256"],
+            "manifest_digest": document_v2["manifest_digest"],
+            "output_dir": str(docx_output),
+            "output_profile": "docx.simple-main-text-to-txt.v1",
+            "accepted_loss_policy": "docx-to-plain-text.v1",
+            "decisions": [
+                {"id": item["id"], "action": "redact"}
+                for item in analysis_v2["findings"]
+            ],
+        })
+        if denied.get("ok") is not False or denied.get("error", {}).get("code") not in {
+            "INCOMPLETE_COVERAGE", "OPAQUE_PART", "UNSUPPORTED_PROFILE"
+        }:
+            raise AssertionError("DOCX trap export was not denied with a coverage error")
+        if list(docx_output.iterdir()) or source_docx.read_bytes() != original_docx:
+            raise AssertionError("Denied DOCX export created a file or modified the source")
+
+        simple_docx = folder / "Простой документ.docx"
+        simple_raw = synthetic_docx(orphan=False)
+        simple_docx.write_bytes(simple_raw)
+        simple = request(executable, {"v": 2, "op": "analyze", "path": str(simple_docx)})
+        if not simple.get("ok") or simple["document"]["coverage"] != "complete" \
+                or simple["document"]["export_allowed"] is not True \
+                or len(simple["findings"]) != 1:
+            raise AssertionError("Minimal DOCX did not meet the exact export profile")
+        saved = request(executable, {
+            "v": 2, "op": "export", "path": str(simple_docx),
+            "source_sha256": simple["document"]["sha256"],
+            "manifest_digest": simple["document"]["manifest_digest"],
+            "output_dir": str(docx_output),
+            "output_profile": "docx.simple-main-text-to-txt.v1",
+            "accepted_loss_policy": "docx-to-plain-text.v1",
+            "decisions": [{"id": simple["findings"][0]["id"], "action": "redact"}],
+        })
+        if not saved.get("ok") or saved["output"]["check"]["status"] != "passed" \
+                or saved["output"]["check"]["reopened"] is not True:
+            raise AssertionError("Minimal DOCX output was not verified")
+        output_docx_txt = Path(saved["output"]["path"])
+        if output_docx_txt.parent.resolve() != docx_output.resolve() \
+                or output_docx_txt.read_text(encoding="utf-8") != "Contact: [СКРЫТО]" \
+                or simple_docx.read_bytes() != simple_raw:
+            raise AssertionError("DOCX output or unchanged original did not match")
+    print("Frozen Windows sidecar: TXT and strict DOCX export, blocked DOCX trap passed")
 
 
 if __name__ == "__main__":

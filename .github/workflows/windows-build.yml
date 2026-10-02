@@ -73,7 +73,11 @@ jobs:
         shell: pwsh
         run: cargo metadata --locked --manifest-path src-tauri/Cargo.toml --format-version 1 > $null
 
-      - name: Build unsigned NSIS installer
+      - name: Test Rust bridge protocol validation
+        shell: pwsh
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
+
+      - name: Build unsigned offline NSIS installer
         shell: pwsh
         run: |
           .\ui\node_modules\.bin\tauri.cmd build
@@ -97,7 +101,8 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: neitra-windows-x64-unsigned
+          name: neitra-windows-x64-offline-unsigned
           path: src-tauri/target/release/bundle/nsis/*-setup.exe
           if-no-files-found: error
+          compression-level: 0
           retention-days: 7

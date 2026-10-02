@@ -4,7 +4,7 @@ import {
   CircleHelp, Clock3, FileCheck2, FilePlus2, FileText, FolderOpen, Info, ListFilter,
   LockKeyhole, Moon, Plus, Search, Settings2, ShieldCheck, Sun, Trash2, UploadCloud, X,
 } from 'lucide-react'
-import { categoryNames, type AnalyzeResult, type Decision, type FileEntry, type Finding } from './types'
+import { categoryNames, type AnalyzeResult, type AnalyzeV2, type Decision, type FileEntry, type Finding } from './types'
 import { chooseFiles, chooseOutputDirectory, demoAnalyze, desktop, engineRequest, readPreview, readVerifiedOutput } from './transport'
 
 type Page = 'work' | 'history' | 'settings' | 'help'
@@ -33,6 +33,40 @@ function fileName(path: string): string {
 function sizeLabel(bytes?: number): string {
   if (bytes === undefined) return ''
   return bytes < 1024 ? `${bytes} Б` : bytes < 1024 * 1024 ? `${Math.round(bytes / 1024)} КБ` : `${(bytes / (1024 * 1024)).toFixed(1)} МБ`
+}
+
+function docxView(result: AnalyzeV2): { preview: string; findings: Finding[] } {
+  const bases = new Map<string, number>()
+  const texts = new Map<string, string>()
+  const surfaces = new Map<string, string>()
+  let offset = 0
+  for (const entry of result.texts) {
+    if (texts.has(entry.id)) throw new Error('Повторный идентификатор текстового фрагмента.')
+    bases.set(entry.id, offset)
+    texts.set(entry.id, entry.text)
+    surfaces.set(entry.id, entry.surface_id)
+    offset += Array.from(entry.text).length + 1
+  }
+  const spans = new Map(result.spans.map(span => [span.id, span]))
+  if (spans.size !== result.spans.length) throw new Error('Повторный идентификатор диапазона.')
+  const findings = result.findings.map(finding => {
+    if (finding.span_ids.length !== 1) throw new Error('Неоднозначное положение находки.')
+    const span = spans.get(finding.span_ids[0])
+    if (!span) throw new Error('Положение находки отсутствует.')
+    const base = bases.get(span.logical_text_id)
+    const content = texts.get(span.logical_text_id)
+    if (base === undefined || content === undefined || span.surface_id !== surfaces.get(span.logical_text_id) ||
+        span.start < 0 || span.end <= span.start || span.end > Array.from(content).length ||
+        Array.from(content).slice(span.start, span.end).join('') !== finding.value) {
+      throw new Error('Положение находки не совпадает с извлечённым текстом.')
+    }
+    return {
+      id: finding.id, category: finding.category, start: base + span.start, end: base + span.end,
+      value: finding.value, context: finding.context, confidence: finding.confidence,
+      origin: 'visible_text' as const, reason: finding.reason,
+    }
+  })
+  return { preview: result.texts.map(entry => entry.text).join('\n'), findings }
 }
 
 function badgeCategory(category: Finding['category']) {
@@ -110,6 +144,7 @@ export default function App() {
   const [dragging, setDragging] = useState(false)
   const [queueTick, setQueueTick] = useState(0)
   const [globalError, setGlobalError] = useState('')
+  const [pendingLossKey, setPendingLossKey] = useState<string | null>(null)
   const input = useRef<HTMLInputElement>(null)
   const processing = useRef(new Set<string>())
   const seq = useRef(0)
@@ -159,29 +194,51 @@ export default function App() {
     processing.current.add(next.key)
     updateItem(next.key, { status: 'analyzing' })
     void (async () => {
-      if (!/\.txt$/i.test(next.name)) {
-        updateItem(next.key, { status: 'unsupported', error: 'В этой версии доступен только текстовый файл .txt в кодировке UTF-8.' })
+      if (!/\.(txt|docx)$/i.test(next.name)) {
+        updateItem(next.key, { status: 'unsupported', error: 'Проверяемые профили: TXT UTF-8 и ограниченный DOCX. Для этого формата экспорт пока недоступен.' })
         return
       }
       if (!desktop) {
+        if (!/\.txt$/i.test(next.name)) {
+          updateItem(next.key, { status: 'unsupported', error: 'DOCX проверяется только в настольной версии.' })
+          return
+        }
         if (!next.source) throw new Error('Файл недоступен')
         const bytes = new Uint8Array(await next.source.arrayBuffer())
         const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes).replace(/^\uFEFF/, '')
-        updateItem(next.key, { result: demoAnalyze(text), preview: text, status: 'ready' })
+        const result = demoAnalyze(text)
+        updateItem(next.key, { result, displayFindings: result.findings, preview: text, status: 'ready' })
         return
       }
-      const response = await engineRequest({ v: 1, op: 'analyze', path: next.path })
+      const response = await engineRequest({ v: /\.docx$/i.test(next.name) ? 2 : 1, op: 'analyze', path: next.path })
       if (!response.ok) {
         updateItem(next.key, { status: 'error', error: engineError(response) })
         return
       }
-      if (!('document' in response) || response.document.coverage !== 'complete') {
+      if (!('document' in response)) {
+        updateItem(next.key, { status: 'error', error: 'Неполный результат анализа. Экспорт заблокирован.' })
+        return
+      }
+      if (response.v === 2) {
+        const result = response as AnalyzeV2
+        const mapped = docxView(result)
+        const blockedReason = !result.document.export_allowed || result.document.coverage !== 'complete' ||
+          result.document.block_codes.length > 0 || result.uninspected.length > 0
+          ? `Экспорт заблокирован: ${result.document.block_codes.join(', ') || 'части документа не проверены'}. Непроверенных поверхностей: ${result.uninspected.length}.`
+          : undefined
+        updateItem(next.key, {
+          status: 'ready', result, size: result.document.size, preview: mapped.preview,
+          displayFindings: mapped.findings, blockedReason,
+        })
+        return
+      }
+      if (response.document.coverage !== 'complete') {
         updateItem(next.key, { status: 'error', error: 'Неполный результат анализа. Экспорт заблокирован.' })
         return
       }
       const result = response as AnalyzeResult
       if (result.document.size > PREVIEW_LIMIT) {
-        updateItem(next.key, { status: 'ready', result, size: result.document.size,
+        updateItem(next.key, { status: 'ready', result, displayFindings: result.findings, size: result.document.size,
           previewError: 'Файл больше 1 МБ. Проверьте находки по фрагментам и просмотрите результат перед передачей.' })
         return
       }
@@ -191,17 +248,17 @@ export default function App() {
           updateItem(next.key, { status: 'error', error: 'Файл изменился во время анализа. Добавьте его заново.' })
           return
         }
-        updateItem(next.key, { status: 'ready', result, size: result.document.size, preview: preview.text })
+        updateItem(next.key, { status: 'ready', result, displayFindings: result.findings, size: result.document.size, preview: preview.text })
       } catch {
         updateItem(next.key, { status: 'error', error: 'Не удалось проверить предпросмотр файла. Добавьте его заново.' })
       }
     })().catch(error => {
-      updateItem(next.key, { status: 'error', error: desktop ? 'Не удалось обработать файл. Проверьте, что это UTF-8 TXT, и повторите попытку.' : `Не удалось прочитать файл: ${errorText(error)}` })
+      updateItem(next.key, { status: 'error', error: desktop ? 'Не удалось проверить файл или его внутренние части. Повторите попытку с поддерживаемым профилем.' : `Не удалось прочитать файл: ${errorText(error)}` })
     }).finally(() => { processing.current.delete(next.key); setQueueTick(value => value + 1) })
   }, [items, updateItem, queueTick])
 
   const active = items.find(item => item.key === selected) ?? items[0]
-  const findings = active?.result?.findings ?? []
+  const findings = active?.displayFindings ?? []
   const unreviewed = findings.filter(finding => !active?.decisions[finding.id]).length
   const showFindings = useMemo(() => findings.filter(finding =>
     filter === 'all' || (filter === 'unreviewed' ? !active?.decisions[finding.id] : finding.confidence === filter),
@@ -250,21 +307,34 @@ export default function App() {
     updateItem(active.key, { decisions: { ...active.decisions, [id]: action } })
   }
 
-  const exportFile = async () => {
+  const exportFile = async (lossAccepted = false) => {
     if (!active || active.status !== 'ready' || !active.result || unreviewed || !desktop) return
+    if (active.result.v === 2) {
+      if (!active.result.document.export_allowed || active.result.document.coverage !== 'complete') return
+      if (!lossAccepted) { setPendingLossKey(active.key); return }
+      if (pendingLossKey !== active.key) return
+      setPendingLossKey(null)
+    }
     setGlobalError('')
     let outputDir: string | null
     try { outputDir = await chooseOutputDirectory() } catch { setGlobalError('Не удалось выбрать папку для результата.'); return }
     if (!outputDir) return
     updateItem(active.key, { status: 'exporting' })
     try {
-      const response = await engineRequest({
+      const request = active.result.v === 2 ? {
+        v: 2, op: 'export', path: active.path, source_sha256: active.result.document.sha256,
+        manifest_digest: active.result.document.manifest_digest,
+        output_profile: 'docx.simple-main-text-to-txt.v1', accepted_loss_policy: 'docx-to-plain-text.v1',
+        output_dir: outputDir,
+        decisions: active.result.findings.map(finding => ({ id: finding.id, action: active.decisions[finding.id] })),
+      } : {
         v: 1, op: 'export', path: active.path, source_sha256: active.result.document.sha256,
         output_dir: outputDir,
         decisions: active.result.findings.map(finding => ({ id: finding.id, action: active.decisions[finding.id] })),
-      })
+      }
+      const response = await engineRequest(request)
       if (!response.ok) { updateItem(active.key, { status: 'ready', error: engineError(response) }); return }
-      if (!('output' in response) || response.output.check !== 'passed') {
+      if (!('output' in response) || (response.v === 1 ? response.output.check !== 'passed' : response.output.check.status !== 'passed' || !response.output.check.reopened)) {
         updateItem(active.key, { status: 'ready', error: 'Проверка результата не завершена. Файл нельзя считать готовым.' })
         return
       }
@@ -275,6 +345,13 @@ export default function App() {
         if (opened.sha256 !== response.output.sha256) throw new Error('Хеш результата не совпал с проверенным экспортом.')
         verifiedPreview = opened.text
       } catch (error) {
+        if (!errorText(error).includes('превышает предел просмотра 1 МиБ')) {
+          updateItem(active.key, {
+            status: 'error',
+            error: `Файл был создан, но приложение не смогло повторно открыть и сверить результат. Не передавайте его. Путь для проверки: ${response.output.path}. ${errorText(error)}`,
+          })
+          return
+        }
         verifiedPreviewError = `Повторный просмотр результата недоступен: ${errorText(error)} Проверьте файл перед передачей.`
       }
       updateItem(active.key, { status: 'exported', exportResult: response, verifiedPreview, verifiedPreviewError, error: undefined })
@@ -298,7 +375,7 @@ export default function App() {
           <button className={page === 'help' ? 'nav-item active' : 'nav-item'} onClick={() => setPage('help')}><CircleHelp size={18} /> О программе</button>
         </nav>
         <div className="sidebar-spacer" />
-        <div className="sidebar-note"><span className="note-icon"><LockKeyhole size={17} /></span><strong>Локальная обработка</strong><p>Этот срез работает с TXT UTF-8. Отправка содержимого документа в сеть не предусмотрена.</p></div>
+        <div className="sidebar-note"><span className="note-icon"><LockKeyhole size={17} /></span><strong>Локальная обработка</strong><p>TXT UTF-8 и ограниченная проверка DOCX выполняются на этом устройстве.</p></div>
         <div className="sidebar-bottom"><span>Версия интерфейса 0.1</span><span className="sidebar-dot" /> <span>{desktop ? 'Настольная версия' : 'Демо интерфейса'}</span></div>
       </aside>
 
@@ -316,9 +393,9 @@ export default function App() {
           {items.length === 0 ? <div className="empty-stage">
             <div className={`drop-area ${dragging ? 'drop-active' : ''}`}>
               <div className="drop-icon"><UploadCloud size={31} strokeWidth={1.8} /></div>
-              <h2>Начните с документа</h2><p>{desktop ? 'Выберите TXT-файл на компьютере.' : 'Перетащите TXT-файл сюда или выберите его на компьютере.'}</p>
+              <h2>Начните с документа</h2><p>{desktop ? 'Выберите TXT или DOCX на компьютере.' : 'Перетащите TXT-файл сюда или выберите его на компьютере.'}</p>
               <button className="button-primary" onClick={addFiles}><FolderOpen size={18} /> Выбрать файлы</button>
-              <span className="drop-format">TXT · UTF-8 · до 10 МБ на файл</span>
+              <span className="drop-format">TXT UTF-8 · DOCX с проверкой внутренних частей</span>
             </div>
             <div className="steps-row"><div><span>01</span><strong>Добавьте</strong><p>Один файл или несколько</p></div><div><span>02</span><strong>Проверьте</strong><p>Находки в коротком контексте</p></div><div><span>03</span><strong>Сохраните</strong><p>После проверки результата</p></div></div>
           </div> : <>
@@ -334,18 +411,19 @@ export default function App() {
               <div className="doc-toolbar"><div className="doc-icon"><FileText size={23} /></div><div className="doc-title"><strong title={active.name}>{active.name}</strong><span>{sizeLabel(active.size)}{active.size ? ' · ' : ''}{active.status === 'analyzing' ? 'Анализ…' : active.status === 'queued' ? 'Ожидает обработки' : active.status === 'unsupported' ? 'Формат не поддерживается' : active.status === 'error' ? 'Ошибка обработки' : active.status === 'exporting' ? 'Экспорт и проверка…' : active.status === 'exported' ? 'Результат создан' : `${findings.length} находок · ${unreviewed} без решения`}</span></div>
                 <button className="icon-button remove-button" aria-label={`Убрать ${active.name} из сеанса`} title="Убрать из сеанса" onClick={() => { setItems(old => old.filter(item => item.key !== active.key)); setSelected(null) }}><Trash2 size={17} /></button>
               </div>
-              {(active.status === 'queued' || active.status === 'analyzing') && <div className="processing-state" role="status"><div className="spinner" /><strong>{active.status === 'queued' ? 'Ожидание очереди' : 'Ищем находки в документе'}</strong><p>Обработка выполняется локально.</p></div>}
+              {(active.status === 'queued' || active.status === 'analyzing') && <div className="processing-state" role="status"><div className="spinner" /><strong>{active.status === 'queued' ? 'Ожидание очереди' : /\.docx$/i.test(active.name) ? 'Проверяем внутренние части DOCX' : 'Ищем находки в документе'}</strong><p>Обработка выполняется локально.</p></div>}
               {(active.status === 'unsupported' || active.status === 'error') && <div className="problem-state" role="alert"><AlertCircle size={24} /><strong>{active.status === 'unsupported' ? 'Профиль файла пока не поддерживается' : 'Не удалось обработать файл'}</strong><p>{active.error}</p><button className="button-secondary" onClick={addFiles}>Выбрать другой файл</button></div>}
               {(active.status === 'ready' || active.status === 'exporting' || active.status === 'exported') && <>
-                <div className="summary-band"><span className="summary-icon"><Search size={19} /></span><div><small>ОБНАРУЖЕНО</small><strong>{findings.length} {findings.length === 1 ? 'находка' : 'находок'}</strong></div><span className="summary-divider" /><div><small>НУЖНО РЕШЕНИЕ</small><strong>{unreviewed}</strong></div><span className="summary-tag">TXT · полный охват профиля</span></div>
+                <div className="summary-band"><span className="summary-icon"><Search size={19} /></span><div><small>{active.result?.v === 2 && !active.result.texts.length ? 'ПОИСК НЕ ВЫПОЛНЕН' : active.result?.v === 2 && active.result.document.coverage === 'incomplete' ? 'ПОИСК НЕПОЛНЫЙ' : 'ОБНАРУЖЕНО'}</small><strong>{active.result?.v === 2 && !active.result.texts.length ? '—' : `${findings.length} ${findings.length === 1 ? 'находка' : 'находок'}${active.result?.v === 2 && active.result.document.coverage === 'incomplete' ? ' в проверенном тексте' : ''}`}</strong></div><span className="summary-divider" /><div><small>НУЖНО РЕШЕНИЕ</small><strong>{unreviewed}</strong></div><span className="summary-tag">{active.result?.v === 2 ? active.result.document.export_allowed ? 'DOCX · ограниченный профиль' : 'DOCX · неполная проверка' : 'TXT · полный охват профиля'}</span></div>
+                {active.blockedReason && <div role="alert" className="inline-error"><AlertCircle size={17} />{active.blockedReason} Исходный файл не менялся.</div>}
                 <div className="preview-heading"><div><strong>Предпросмотр</strong><span>{view === 'result' ? 'Повторно открытый сохранённый TXT, сверенный по SHA-256.' : view === 'after' ? 'План замен по принятым решениям. Это не открытый выходной файл.' : 'Подсветка помогает проверить находки и не заменяет проверку выходного файла.'}</span></div><div className="segmented" aria-label="Режим предпросмотра"><button className={view === 'before' ? 'selected' : ''} onClick={() => setView('before')}>До</button><button className={view === 'after' ? 'selected' : ''} onClick={() => setView('after')}>План замен</button>{active.status === 'exported' && active.verifiedPreview !== undefined && <button className={view === 'result' ? 'selected' : ''} onClick={() => setView('result')}>Результат</button>}</div></div>
-                <div className="paper-wrap"><div className="paper-label"><FileText size={14} /> Текст документа <span>{view === 'result' ? 'Сохранённый файл' : view === 'after' ? 'План, выходной файл не открыт' : 'Оригинал'}</span></div>
-                  {view === 'result' ? active.verifiedPreview !== undefined ? <div className="document-text">{active.verifiedPreview}</div> : <div className="preview-unavailable"><Info size={20} />Сохранённый файл не удалось повторно открыть.</div> : active.preview !== undefined ? <DocumentText text={active.preview} findings={findings} decisions={active.decisions} view={view} activeFindingId={activeFindingId} /> : <div className="preview-unavailable"><Info size={20} />{active.previewError ?? 'Загружаем предпросмотр…'}</div>}
+                <div className="paper-wrap"><div className="paper-label"><FileText size={14} /> {active.result?.v === 2 ? 'Извлечённый текст DOCX' : 'Текст документа'} <span>{view === 'result' ? 'Сохранённый файл' : view === 'after' ? 'План, выходной файл не открыт' : active.result?.v === 2 ? 'Представление, не оформление Word' : 'Оригинал'}</span></div>
+                  {view === 'result' ? active.verifiedPreview !== undefined ? <div className="document-text">{active.verifiedPreview}</div> : <div className="preview-unavailable"><Info size={20} />Сохранённый файл не удалось повторно открыть.</div> : active.result?.v === 2 && !active.result.texts.length ? <div className="preview-unavailable"><Info size={20} />Текст DOCX пока не извлечён. Проверка внутренних частей не является поиском персональных данных.</div> : active.preview !== undefined ? <DocumentText text={active.preview} findings={findings} decisions={active.decisions} view={view} activeFindingId={activeFindingId} /> : <div className="preview-unavailable"><Info size={20} />{active.previewError ?? 'Загружаем предпросмотр…'}</div>}
                 </div>
                 {active.error && <div role="alert" className="inline-error"><AlertCircle size={17} />{active.error}</div>}
-                {active.status === 'exported' && active.exportResult && <div className="export-success" role="status"><CheckCircle2 size={21} /><div><strong>Экспорт завершён; проверка профиля пройдена</strong><p>{active.exportResult.output.path}</p><small>Скрыто: {active.exportResult.output.redacted} · Оставлено: {active.exportResult.output.kept} · Находок в результате: {active.exportResult.output.residual_findings}. Это не гарантия отсутствия всех чувствительных данных.</small>{active.verifiedPreviewError && <p role="alert">{active.verifiedPreviewError}</p>}</div></div>}
+                {active.status === 'exported' && active.exportResult && <div className="export-success" role="status"><CheckCircle2 size={21} /><div><strong>Экспорт завершён; проверка профиля пройдена</strong><p>{active.exportResult.output.path}</p><small>Скрыто: {active.exportResult.output.redacted} · Оставлено: {active.exportResult.output.kept} · Находок в результате: {active.exportResult.v === 2 ? active.exportResult.output.check.residual_findings : active.exportResult.output.residual_findings}. Это не гарантия отсутствия всех чувствительных данных.</small>{active.verifiedPreviewError && <p role="alert">{active.verifiedPreviewError}</p>}</div></div>}
                 <div className="doc-actions"><div className="decision-progress"><span className="progress-track"><span style={{ width: `${findings.length ? ((findings.length - unreviewed) / findings.length) * 100 : 100}%` }} /></span><small>Решения: {findings.length - unreviewed} / {findings.length}</small></div>
-                  <button className="button-primary" disabled={active.status !== 'ready' || unreviewed > 0 || !desktop} onClick={exportFile}>{active.status === 'exporting' ? 'Проверка результата…' : active.status === 'exported' ? 'Результат сохранён' : !desktop ? 'Экспорт в настольной версии' : 'Выбрать папку и экспортировать'}<ArrowRight size={17} /></button>
+                  <button className="button-primary" disabled={active.status !== 'ready' || unreviewed > 0 || !desktop || !!active.blockedReason} onClick={() => void exportFile()}>{active.status === 'exporting' ? 'Проверка результата…' : active.status === 'exported' ? 'Результат сохранён' : !desktop ? 'Экспорт в настольной версии' : active.blockedReason ? 'Экспорт заблокирован' : 'Выбрать папку и экспортировать'}<ArrowRight size={17} /></button>
                 </div>
               </>}
             </div>}
@@ -354,22 +432,23 @@ export default function App() {
         </div>}
 
         {page === 'history' && <div className="secondary-page"><span className="eyebrow">ТЕКУЩИЙ СЕАНС</span><h1>Файлы и результаты</h1><p>Здесь видны только файлы, добавленные с момента запуска. Содержимое документов в истории интерфейса не записывается.</p>{items.length ? <div className="session-list">{items.map(item => <button key={item.key} onClick={() => { setSelected(item.key); setPage('work') }}><FileText size={19} /><span><strong>{item.name}</strong><small>{item.status === 'exported' ? 'Экспортирован' : item.status === 'ready' ? 'Ожидает проверки' : item.status === 'error' || item.status === 'unsupported' ? 'Требует внимания' : 'Обработка'}</small></span><ChevronRight size={18} /></button>)}</div> : <div className="secondary-empty"><Clock3 size={28} /><strong>В этом сеансе файлов пока нет</strong><button className="button-secondary" onClick={() => setPage('work')}>Перейти к обработке <ArrowRight size={16} /></button></div>}</div>}
-        {page === 'settings' && <div className="secondary-page"><span className="eyebrow">ПРЕДПОЧТЕНИЯ</span><h1>Настройки</h1><p>Параметры интерфейса для этого устройства.</p><section className="settings-card"><div><strong>Тема оформления</strong><span>Переключайте вручную в любое время.</span></div><button className="button-secondary" onClick={() => setTheme(theme === 'light' ? 'dark' : 'light')}>{theme === 'light' ? <Sun size={17} /> : <Moon size={17} />}{theme === 'light' ? 'Светлая' : 'Тёмная'}<ChevronDown size={16} /></button></section><section className="settings-card"><div><strong>Профиль обработки</strong><span>В первом срезе принимаются только TXT-файлы UTF-8. Выбор дополнительных форматов появится после их проверки.</span></div><span className="settings-value">TXT UTF-8</span></section><p className="settings-footnote">Настройка темы хранится локально в браузерном хранилище интерфейса. Содержимое документов туда не записывается.</p></div>}
-        {page === 'help' && <div className="secondary-page"><span className="eyebrow">СПРАВКА</span><h1>Как проверить документ</h1><p>Для этой версии предусмотрен один проверяемый профиль: обычный текст UTF-8.</p><div className="help-grid"><section><FilePlus2 size={22} /><strong>1. Добавьте файлы</strong><p>Выберите несколько TXT-файлов{desktop ? '.' : ' или перетащите их в окно.'}</p></section><section><ListFilter size={22} /><strong>2. Решите по каждой находке</strong><p>Откройте короткий фрагмент, затем нажмите «Скрыть» или «Оставить».</p></section><section><FileCheck2 size={22} /><strong>3. Создайте результат</strong><p>Программа повторно откроет новый файл и проверит выбранные замены перед сообщением об успехе.</p></section></div><div className="help-note"><AlertCircle size={19} />Автоматический поиск может пропустить данные. Перед передачей результата другому получателю просмотрите его целиком.</div><button className="button-primary" onClick={() => setPage('work')}><ArrowLeft size={17} /> К обработке</button></div>}
+        {page === 'settings' && <div className="secondary-page"><span className="eyebrow">ПРЕДПОЧТЕНИЯ</span><h1>Настройки</h1><p>Параметры интерфейса для этого устройства.</p><section className="settings-card"><div><strong>Тема оформления</strong><span>Переключайте вручную в любое время.</span></div><button className="button-secondary" onClick={() => setTheme(theme === 'light' ? 'dark' : 'light')}>{theme === 'light' ? <Sun size={17} /> : <Moon size={17} />}{theme === 'light' ? 'Светлая' : 'Тёмная'}<ChevronDown size={16} /></button></section><section className="settings-card"><div><strong>Профиль обработки</strong><span>TXT UTF-8; DOCX только в пределах показанного профиля. Непроверенные части блокируют экспорт.</span></div><span className="settings-value">TXT / DOCX</span></section><p className="settings-footnote">Настройка темы хранится локально в браузерном хранилище интерфейса. Содержимое документов туда не записывается.</p></div>}
+        {page === 'help' && <div className="secondary-page"><span className="eyebrow">СПРАВКА</span><h1>Как проверить документ</h1><p>Доступны обычный TXT UTF-8 и ограниченный профиль DOCX; приложение укажет непроверенные части.</p><div className="help-grid"><section><FilePlus2 size={22} /><strong>1. Добавьте файлы</strong><p>Выберите несколько файлов{desktop ? ' TXT или DOCX.' : ' TXT или перетащите их в окно.'}</p></section><section><ListFilter size={22} /><strong>2. Решите по каждой находке</strong><p>Откройте короткий фрагмент, затем нажмите «Скрыть» или «Оставить».</p></section><section><FileCheck2 size={22} /><strong>3. Создайте результат</strong><p>Программа повторно откроет новый файл и проверит выбранные замены перед сообщением об успехе.</p></section></div><div className="help-note"><AlertCircle size={19} />Автоматический поиск может пропустить данные. Перед передачей результата другому получателю просмотрите его целиком.</div><button className="button-primary" onClick={() => setPage('work')}><ArrowLeft size={17} /> К обработке</button></div>}
       </main>
 
       {page === 'work' && <aside className="inspector" aria-label="Панель находок">
         <div className="inspector-heading"><span className="inspector-icon"><ShieldCheck size={18} /></span><div><strong>Находки</strong><small>Проверка по документу</small></div><span className="inspector-count">{findings.length}</span></div>
-        {!active || !active.result ? <div className="inspector-empty"><div className="inspector-illustration"><Search size={30} strokeWidth={1.5} /></div><h2>Находки появятся здесь</h2><p>После добавления TXT-файла покажем короткие фрагменты с контекстом. Вы примете решение по каждому из них.</p><div className="inspector-separator" /><strong>В первом срезе</strong><div className="scope-row"><span className="scope-dot" /> Поиск адресов электронной почты и телефонов</div><div className="scope-row"><span className="scope-dot" /> Возможные совпадения для ручной проверки</div><div className="scope-row"><span className="scope-dot" /> Проверка созданного TXT-файла</div></div> : <>
+        {!active || !active.result ? <div className="inspector-empty"><div className="inspector-illustration"><Search size={30} strokeWidth={1.5} /></div><h2>Находки появятся здесь</h2><p>После добавления файла покажем короткие фрагменты с контекстом и сообщим о непроверенных частях.</p><div className="inspector-separator" /><strong>В текущем срезе</strong><div className="scope-row"><span className="scope-dot" /> Поиск адресов электронной почты и телефонов</div><div className="scope-row"><span className="scope-dot" /> Возможные совпадения для ручной проверки</div><div className="scope-row"><span className="scope-dot" /> Проверка созданного TXT-файла</div></div> : <>
           <div className="inspector-summary"><div><strong>{findings.length - unreviewed}<span> / {findings.length}</span></strong><small>решений принято</small></div><div className="mini-track"><span style={{ width: `${findings.length ? ((findings.length - unreviewed) / findings.length) * 100 : 100}%` }} /></div></div>
           <div className="filter-line" aria-label="Фильтр находок"><button className={filter === 'all' ? 'active' : ''} onClick={() => { setFilter('all'); setFindingPage(0) }}>Все</button><button className={filter === 'possible' ? 'active' : ''} onClick={() => { setFilter('possible'); setFindingPage(0) }}>Возможные</button><button className={filter === 'unreviewed' ? 'active' : ''} onClick={() => { setFilter('unreviewed'); setFindingPage(0) }}>Без решения</button></div>
           {unreviewed > 0 && <button type="button" className="next-unreviewed" onClick={nextUnreviewed}>Следующая без решения <ArrowRight size={15} /></button>}
           <div className="findings-range" aria-live="polite">{showFindings.length ? `${currentFindingPage * FINDINGS_PER_PAGE + 1}–${Math.min((currentFindingPage + 1) * FINDINGS_PER_PAGE, showFindings.length)} из ${showFindings.length} по фильтру` : '0 находок по фильтру'}</div>
-          <div className="findings-scroll">{showFindings.length ? pageFindings.map(finding => <FindingCard key={finding.id} finding={finding} decision={active.decisions[finding.id]} onDecision={action => decide(finding.id, action)} onShow={() => showInText(finding)} active={activeFindingId === finding.id} previewAvailable={active.preview !== undefined} />) : <div className="no-findings"><CheckCircle2 size={24} /><strong>{findings.length ? 'По фильтру ничего нет' : 'Совпадений не обнаружено'}</strong><p>{findings.length ? 'Выберите другой фильтр.' : 'Автоматический поиск не гарантирует отсутствие чувствительных данных. Просмотрите документ перед передачей.'}</p></div>}</div>
+          <div className="findings-scroll">{showFindings.length ? pageFindings.map(finding => <FindingCard key={finding.id} finding={finding} decision={active.decisions[finding.id]} onDecision={action => decide(finding.id, action)} onShow={() => showInText(finding)} active={activeFindingId === finding.id} previewAvailable={active.preview !== undefined} />) : <div className="no-findings"><CheckCircle2 size={24} /><strong>{findings.length ? 'По фильтру ничего нет' : active.blockedReason ? 'Проверка неполная' : 'Совпадений не обнаружено'}</strong><p>{findings.length ? 'Выберите другой фильтр.' : active.blockedReason ? 'Есть непроверенные части. Отсутствие находок здесь не означает отсутствие данных в файле.' : 'Автоматический поиск не гарантирует отсутствие чувствительных данных. Просмотрите документ перед передачей.'}</p></div>}</div>
           {showFindings.length > FINDINGS_PER_PAGE && <div className="findings-pager" role="group" aria-label="Страницы находок"><button type="button" onClick={() => setFindingPage(currentFindingPage - 1)} disabled={currentFindingPage === 0} aria-label="Предыдущая страница находок"><ArrowLeft size={16} /></button><span>Страница {currentFindingPage + 1} из {findingPageCount}</span><button type="button" onClick={() => setFindingPage(currentFindingPage + 1)} disabled={currentFindingPage >= findingPageCount - 1} aria-label="Следующая страница находок"><ArrowRight size={16} /></button></div>}
           <div className="inspector-foot"><Info size={16} /><span>«Уверенно» означает оценку детектора, а не гарантированную правильность. Решение требуется для всех находок.</span></div>
         </>}
       </aside>}
+      {pendingLossKey && active?.key === pendingLossKey && <div className="loss-backdrop" role="presentation"><div className="loss-dialog" role="dialog" aria-modal="true" aria-labelledby="loss-title"><h2 id="loss-title">Экспорт DOCX в TXT</h2><p>Оформление, стили и возможность редактировать результат как документ Word будут утрачены. Исходный DOCX останется без изменений. Экспорт начнётся только после выбора папки и повторной проверки результата.</p><div className="loss-actions"><button type="button" className="button-secondary" onClick={() => setPendingLossKey(null)}>Отмена</button><button type="button" className="button-primary" onClick={() => void exportFile(true)}>Понятно, продолжить</button></div></div></div>}
     </div>
   )
 }

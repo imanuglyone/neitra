@@ -8,6 +8,7 @@ import sys
 from typing import Any
 
 from .core import handle
+from .v2 import handle_v2
 
 MAX_FRAME = 8 * 1024 * 1024
 
@@ -31,8 +32,14 @@ def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return obj
 
 
-def _error(code: str) -> dict[str, Any]:
-    return {"v": 1, "ok": False, "error": {"code": code, "message": "Некорректный запрос к ядру."}}
+def _error(code: str, version: int = 1) -> dict[str, Any]:
+    return {"v": version, "ok": False, "error": {"code": code, "message": "Некорректный запрос к ядру."}}
+
+
+def dispatch(request: Any) -> dict[str, Any]:
+    if isinstance(request, dict) and type(request.get("v")) is int and request["v"] == 2:
+        return handle_v2(request)
+    return handle(request)
 
 
 def run_once() -> None:
@@ -42,12 +49,12 @@ def run_once() -> None:
             response = _error("FRAME_TOO_LARGE")
         else:
             request = json.loads(_read_exact(length).decode("utf-8"), object_pairs_hook=_no_duplicates)
-            response = handle(request)
+            response = dispatch(request)
     except (ValueError, UnicodeDecodeError, json.JSONDecodeError, struct.error):
         response = _error("INVALID_FRAME")
     encoded = json.dumps(response, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
     if len(encoded) > MAX_FRAME:
-        encoded = json.dumps(_error("RESPONSE_TOO_LARGE"), ensure_ascii=False).encode("utf-8")
+        encoded = json.dumps(_error("RESPONSE_TOO_LARGE", response.get("v", 1)), ensure_ascii=False).encode("utf-8")
     sys.stdout.buffer.write(struct.pack(">I", len(encoded)) + encoded)
     sys.stdout.buffer.flush()
 
