@@ -467,8 +467,8 @@ function Invoke-NeitraProcessCleanupFaultTests {
         throw 'Cleanup failure gate did not block downstream uninstall and Remove-Item operations.'
     }
 
-    $source = Get-Content -LiteralPath $PSCommandPath -Raw
-    $finallyStart = $source.LastIndexOf("`nfinally {`n    if ([string]::IsNullOrWhiteSpace(`$installDir))")
+    $source = [IO.File]::ReadAllText($PSCommandPath) -replace "`r`n?", "`n"
+    $finallyStart = $source.LastIndexOf("`nfinally {`n    if ([string]::IsNullOrWhiteSpace(`$installDir))", [StringComparison]::Ordinal)
     if ($finallyStart -lt 0) {
         throw 'Static cleanup ordering check could not locate finally.'
     }
