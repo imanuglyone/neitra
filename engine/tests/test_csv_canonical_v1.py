@@ -175,7 +175,7 @@ class CanonicalCsvSpikeTests(unittest.TestCase):
         )
         duplicate_edits = [
             edit,
-            CsvEdit(1, 0, 2, 5, "mail"),
+            CsvEdit(1, 0, 2, 5, "exa"),
         ]
         self.assertEqual(
             code(lambda: plan_csv_replacements(raw, digest, duplicate_edits)),
