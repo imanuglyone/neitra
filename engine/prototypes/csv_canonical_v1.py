@@ -127,11 +127,13 @@ class CsvFileExport:
 
 
 def _decode(
-    raw: bytes, *, max_bytes: int = MAX_BYTES,
+    raw: bytes, *, max_bytes: int | None = None,
     limit_code: str = "RESOURCE_LIMIT",
 ) -> str:
     if not isinstance(raw, bytes):
         raise CsvProfileError("INVALID_INPUT")
+    if max_bytes is None:
+        max_bytes = MAX_BYTES
     if len(raw) > max_bytes:
         raise CsvProfileError(limit_code)
     if raw.startswith((b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff")):
@@ -188,9 +190,11 @@ def _check_output_budget(output: bytes) -> None:
 
 
 def _parse(
-    raw: bytes, *, max_bytes: int = MAX_BYTES,
+    raw: bytes, *, max_bytes: int | None = None,
     limit_code: str = "RESOURCE_LIMIT",
 ) -> tuple[str, list[list[str]]]:
+    if max_bytes is None:
+        max_bytes = MAX_BYTES
     text = _decode(raw, max_bytes=max_bytes, limit_code=limit_code)
     if not text:
         raise CsvProfileError("CSV_EMPTY")
