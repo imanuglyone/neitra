@@ -111,7 +111,7 @@ function Wait-NeitraMainProcess([string]$mainExe, [string]$installDir, [hashtabl
 }
 
 function Get-NeitraProcessById([int]$processId) {
-    Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $processId" -ErrorAction SilentlyContinue
+    Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $processId" -ErrorAction Stop
 }
 
 function Stop-NeitraTrackedProcess([pscustomobject]$tracked) {
@@ -368,7 +368,13 @@ finally {
         # Last bounded process scan before uninstall. Only processes whose PID,
         # name, creation time and executable path match a new install process
         # can be stopped by Stop-NeitraTrackedProcesses.
-        Stop-NeitraTrackedProcesses $installDir
+        $processCleanupError = $null
+        try {
+            Stop-NeitraTrackedProcesses $installDir
+        } catch {
+            $processCleanupError = $_.Exception.Message
+            Write-Warning "Could not stop every tracked process before uninstall: $processCleanupError"
+        }
 
         $uninstaller = Join-Path $installDir 'uninstall.exe'
         if (Test-Path -LiteralPath $uninstaller -PathType Leaf) {
@@ -394,6 +400,14 @@ finally {
             Write-Host 'Silent NSIS uninstallation verified.'
         } elseif (@(Get-NeitraInstallEntries).Count -ne 0) {
             throw 'The install entry remains but its uninstaller is missing; cleanup failed.'
+        }
+
+        $remainingProcesses = @(Get-NeitraInstallProcesses $installDir)
+        if ($remainingProcesses.Count -ne 0) {
+            throw 'Neitra processes from the installation directory remain after uninstall.'
+        }
+        if (-not [string]::IsNullOrWhiteSpace($processCleanupError)) {
+            throw "Process cleanup failed before uninstall: $processCleanupError"
         }
     }
 }
