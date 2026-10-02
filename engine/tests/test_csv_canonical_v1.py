@@ -96,8 +96,8 @@ class CanonicalCsvSpikeTests(unittest.TestCase):
             report.risk_cells,
             ((1, 1), (2, 1), (3, 1), (4, 1)),
         )
-        self.assertEqual(report.cells[1].text, "+7 (900) 123-45-67")
-        self.assertEqual(report.cells[2].text, "-100.00")
+        self.assertEqual(report.cells[3].text, "+7 (900) 123-45-67")
+        self.assertEqual(report.cells[5].text, "-100.00")
         self.assertEqual(
             code(lambda: plan_csv_replacements(raw, report.source_sha256, [], [])),
             "SPREADSHEET_RISK_UNRESOLVED",
@@ -113,7 +113,7 @@ class CanonicalCsvSpikeTests(unittest.TestCase):
             if cell.row > 0 and cell.column == 1
         ))
         # Inspection neither evaluates nor rewrites spreadsheet-like text.
-        self.assertEqual(inspect_csv(raw).cells[3].text, "=1+1")
+        self.assertEqual(inspect_csv(raw).cells[7].text, "=1+1")
 
     def test_csv_dialect_encoding_and_shape_fail_closed(self):
         rejected = [
