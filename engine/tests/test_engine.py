@@ -83,7 +83,7 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(handle({"v": 1, "op": "analyze", "path": str(self.source)})["error"]["code"],
                          "INVALID_UTF8")
         other = self.directory / "file.pdf"
-        other.write_text("a@b.ru")
+        other.write_text("a@b.ru", encoding="utf-8")
         self.assertEqual(handle({"v": 1, "op": "analyze", "path": str(other)})["error"]["code"],
                          "UNSUPPORTED_FORMAT")
         self.source.write_bytes(b"a@b.ru\x00hidden")

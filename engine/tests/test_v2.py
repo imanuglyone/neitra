@@ -222,7 +222,7 @@ class V2ContractTests(unittest.TestCase):
         self.assertEqual(result["check"]["status"], "passed")
         self.assertTrue(result["check"]["reopened"])
         self.assertEqual(result["check"]["declared_losses"], ["docx-to-plain-text.v1"])
-        self.assertEqual(Path(result["path"]).read_text(), "[СКРЫТО]")
+        self.assertEqual(Path(result["path"]).read_text(encoding="utf-8"), "[СКРЫТО]")
         self.assertEqual(self.source.read_bytes(), original)
         self.assertEqual(len(list(self.target.iterdir())), 1)
 
