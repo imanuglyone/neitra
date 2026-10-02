@@ -28,7 +28,7 @@ Export is permitted only when each flagged cell is explicitly replaced in full w
 
 ## Verifier and disk behavior
 
-The verifier does not trust the planned output or its hash as its expectation. It re-parses the unchanged source, independently rebuilds expected rows from the source cells, span edits and required full-cell replacements, then requires the staged bytes and parsed cell matrix to match exactly. It verifies the mapped source byte ranges again, retains exact raw syntax for untouched cells, rejects residual selected values and confirms dimensions.
+The verifier does not trust the planned output or its hash as its expectation. It re-parses the unchanged source, rebuilds expected rows from the source cells, span edits and required full-cell replacements, then requires the staged bytes and parsed cell matrix to match exactly. It verifies the mapped source byte ranges again, retains exact raw syntax for untouched cells, rejects residual selected values and confirms dimensions. However, the expected-row calculation shares helper functions with the planner. The implementation is not an independently coded verifier, so these tests do not establish a common-mode-error guarantee.
 
 The disk helper writes a temporary file in the requested existing directory, flushes it, reopens and checks it, then publishes under a random generic name using a no-clobber hard link. It reopens the published path and checks it again before returning success. It attempts cleanup after failure and reports cleanup failure separately. It accepts only bytes and a caller-supplied directory; it does **not** prove that the directory came from a user-selected host dialog. Production must add source-path reread/hash binding and host authorization/grant checks.
 
@@ -49,7 +49,9 @@ Command intended for local or CI execution:
 python -m unittest discover -s engine/tests -p test_csv_canonical_v1.py -v
 ```
 
-**Execution status:** not run in the available shell environment. `exec_command` hung even on `pwd`; therefore this report makes no passing-test claim. The current Windows workflow triggers on `main` pushes or manual dispatch and does not run automatically on this spike branch. A Windows run remains required before relying on the file publication test or considering integration.
+**Execution status:** Windows CI run #2 failed only because the test used incorrect indexes into the flattened `report.cells` list: the header occupies indexes 0–1, so the phone, negative value and formula test cells are at indexes 3, 5 and 7. The fix is recorded in [commit `2a4e931`](https://github.com/imanuglyone/neitra/commit/2a4e9311c31ca65cd4c525b007f19be80ef6ffd8). Run [#2](https://github.com/imanuglyone/neitra/actions/runs/36967973205) is the failed run on commit `20490779d29953c93815727340439d8ad0fe10d0`; it exposed this test-index issue.
+
+Windows CI run [#3](https://github.com/imanuglyone/neitra/actions/runs/36968209121) passed on commit [`2a4e931`](https://github.com/imanuglyone/neitra/commit/2a4e9311c31ca65cd4c525b007f19be80ef6ffd8): 48 engine tests passed, 1 skipped. This is evidence for this branch's current engine test suite and spike tests only. It does not establish product support, production protocol integration, target-application CSV behavior, or independent-verifier assurance.
 
 ## Remaining questions
 
