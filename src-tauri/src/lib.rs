@@ -1237,6 +1237,17 @@ mod tests {
     }
 
     #[test]
+    fn v2_manifest_digest_matches_python_canonical_json_golden() {
+        let value = response();
+        let manifest = Value::Object(value.get("manifest").expect("manifest")
+            .as_object().expect("manifest object").clone());
+        assert_eq!(
+            canonical_manifest_digest(&manifest).as_deref(),
+            Some("2731e61efc85e92d76fddcaa1e4b57746a2a1b736760bf1d4466764343b586a9")
+        );
+    }
+
+    #[test]
     fn v2_rejects_export_for_incomplete_coverage() {
         let mut value = response();
         let document = value.get_mut("document").and_then(Value::as_object_mut).expect("document");
