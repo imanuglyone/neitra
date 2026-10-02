@@ -46,7 +46,7 @@ The new tests cover:
 Command intended for local or CI execution:
 
 ```sh
-python -m unittest engine.tests.test_csv_canonical_v1 -v
+python -m unittest discover -s engine/tests -p test_csv_canonical_v1.py -v
 ```
 
 **Execution status:** not run in the available shell environment. `exec_command` hung even on `pwd`; therefore this report makes no passing-test claim. The current Windows workflow triggers on `main` pushes or manual dispatch and does not run automatically on this spike branch. A Windows run remains required before relying on the file publication test or considering integration.
