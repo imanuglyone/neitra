@@ -57,8 +57,10 @@ Workflow `.github/workflows/windows-build.yml` публикует приватн
 [Tauri Updater](https://v2.tauri.app/plugin/updater/).
 
 
-## Последняя проверка CI — 02.10.2026
+## Проверки CI — 02.10.2026
 
-Windows run #9 (commit ec2b52e) завершился с ошибкой проверки ярлыка: Start Menu .lnk найден, но WScript COM вернул пустой TargetPath. Все предшествующие тесты и сборка NSIS прошли; installed sidecar smoke и полное подтверждение установленного пакета не завершились. Диагностический artifact ID 11208650666, размер ZIP 224743334 bytes, SHA-256 08fb258293a0691ae8afb02a4736be3112c7eea04078b6815e6b026c0e46b9dc. Он **не является release-кандидатом**.
+Windows run #9 (commit ec2b52e) завершился с ошибкой проверки ярлыка: Start Menu .lnk найден, но WScript COM вернул пустой TargetPath. Этот диагностический artifact не является release-кандидатом.
 
-В коммитах 4dae41a/c924f83/47f44cf smoke запускает ярлыки, сверяет новый процесс с точным путем установленного neitra.exe, отслеживает безопасную очистку процессов, ограничивает время установки/удаления и требует отсутствия процессов с путями из install dir. Статическое ревью прошло; Windows runs #10–#12 выполняются. До успешного run и ручной проверки чистой Windows пакет остаётся диагностическим.
+Run #10 (commit 4dae41a, GitHub Actions 36964113565) прошёл на Windows x64: 40 Python tests (1 skipped), frozen TXT/DOCX sidecar smoke, frontend, Rust compile/tests, NSIS build, установка и удаление. Установленный smoke запустил Start Menu и Desktop ярлыки и подтвердил точный путь к установленному `neitra.exe`; хеши sidecar и всех файлов `_internal` совпали с staged files; frozen sidecar smoke прошёл после установки; uninstall удалил registry entry, executables и shortcuts. Setup был 214.34 MiB. Диагностический artifact ID 11209322182, ZIP SHA-256 `5b5266f26cb2c4cccf79b2e8ba533b6d7f29208535401435ef4355c9cedfe4e`; он unsigned и не является выпуском.
+
+Независимый read-only review позднее нашёл два P2 в аварийной очистке smoke. Commit dfff0e1 сделал install path уникальным в temp через NSIS `/D=`, сверяет HKCU InstallLocation с этим путём, удаляет частичную установку только внутри созданного temp-prefix и не снимает отслеживаемый PID, если CIM не вернул ExecutablePath. Run #13 проверяет текущий cleanup code; на момент этого обновления все подготовительные шаги зелёные, сборка NSIS выполняется. Runs #11/#12 относятся к более ранним commits. Полная ручная проверка чистой/offline Windows, обычного мастера и целевого i5-3330 остаётся впереди.
