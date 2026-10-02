@@ -30,7 +30,7 @@ Export is permitted only when each flagged cell is explicitly replaced in full w
 
 The verifier does not trust the planned output or its hash as its expectation. It re-parses the unchanged source, rebuilds expected rows from the source cells, span edits and required full-cell replacements, then requires the staged bytes and parsed cell matrix to match exactly. It verifies the mapped source byte ranges again, retains exact raw syntax for untouched cells, rejects residual selected values and confirms dimensions. However, the expected-row calculation shares helper functions with the planner. The implementation is not an independently coded verifier, so these tests do not establish a common-mode-error guarantee.
 
-Cleanup attempts temporary and published paths independently, retries any path that remains, and collects OS error numbers without retaining paths or OS error text. If the filesystem persistently refuses deletion, the spike raises OUTPUT_CLEANUP_FAILED and never reports export success. No process can guarantee physical deletion when the operating system denies every removal attempt; recovery for that exceptional condition must be reported and handled by the host.
+Cleanup attempts temporary and published paths independently, retries any path that remains, and collects OS error numbers without retaining paths or OS error text. If the filesystem persistently refuses deletion, the spike raises OUTPUT_CLEANUP_FAILED and never reports export success. No process can guarantee physical deletion when the operating system denies every removal attempt. The current CsvCleanupError carries only the error code, OS error numbers and unresolved count; it has no basename or opaque host-addressable token, so the host cannot identify a residual published file. This is a blocker for product integration: the host needs an in-memory cleanup handle or equivalent recovery mapping and a clear remediation path, without writing document contents or file paths to logs.
 
 The disk helper writes a temporary file in the requested existing directory, flushes it, reopens and checks it, then publishes under a random generic name using a no-clobber hard link. It reopens the published path and checks it again before returning success. It attempts cleanup after failure and reports cleanup failure separately. It accepts only bytes and a caller-supplied directory; it does **not** prove that the directory came from a user-selected host dialog. Production must add source-path reread/hash binding and host authorization/grant checks.
 
@@ -45,7 +45,8 @@ The new tests cover:
 - strict encoding/dialect/shape behavior, semicolon data, and source/row/column/cell/field/response limits;
 - source hash mismatch, overlap, duplicate selected value and temporary/published disk reread;
 - output-size rejection before temporary-file creation and before verification accepts staging bytes;
-- injected unlink failures showing both cleanup paths are attempted and retried independently, with both removed.
+- injected unlink failures showing both cleanup paths are attempted and retried independently, with both removed;
+- failure of the final published-file verification combined with cleanup failure, asserting export raises and returns no CsvFileExport.
 
 Command intended for local or CI execution:
 
@@ -57,7 +58,7 @@ python -m unittest discover -s engine/tests -p test_csv_canonical_v1.py -v
 
 The first hardening run [#4](https://github.com/imanuglyone/neitra/actions/runs/36968963276) failed to import the spike because the helper-removal edit left a marker adjacent to `def export_csv_file`; [commit `7c63027`](https://github.com/imanuglyone/neitra/commit/7c630270b622ee0a46d2da787c02242a5ce26ea0) removed it and added a persistent unlink-refusal test. Run [#5](https://github.com/imanuglyone/neitra/actions/runs/36969108502) ran 51 tests but failed the existing source-size-limit test: the new default argument captured `MAX_BYTES` at import time, so its patched limit was ignored. [Commit `9706ed6`](https://github.com/imanuglyone/neitra/commit/9706ed6cfe34e19fb8eb98c2763b920f39ed3158) resolves the default at runtime.
 
-Windows CI run [#6](https://github.com/imanuglyone/neitra/actions/runs/36969218128) passed on commit [`9706ed6`](https://github.com/imanuglyone/neitra/commit/9706ed6cfe34e19fb8eb98c2763b920f39ed3158): 51 engine tests passed, 1 skipped. This verifies the isolated branch tests only. It does not establish product support, production protocol integration, target-application CSV behavior, or independent-verifier assurance.
+Windows CI run [#6](https://github.com/imanuglyone/neitra/actions/runs/36969218128) passed on commit [`9706ed6`](https://github.com/imanuglyone/neitra/commit/9706ed6cfe34e19fb8eb98c2763b920f39ed3158): 51 engine tests passed, 1 skipped. This run predates the export-level cleanup-failure regression test added below; a fresh Windows run is required for that test. CI #6 verifies only the isolated branch tests present on its commit and does not establish product support, production protocol integration, target-application CSV behavior, or independent-verifier assurance.
 
 ## Remaining questions
 

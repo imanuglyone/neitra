@@ -256,6 +256,44 @@ class CanonicalCsvSpikeTests(unittest.TestCase):
             # OS refusal means deletion cannot be guaranteed; export still fails.
             self.assertTrue(published.exists())
 
+    def test_export_does_not_return_when_final_verify_and_cleanup_fail(self):
+        raw = b"kind,value\r\ncontact,secret@example.test\r\n"
+        selected = "secret@example.test"
+        edit = CsvEdit(1, 1, 0, len(selected), selected)
+        digest = hashlib.sha256(raw).hexdigest()
+        plan = plan_csv_replacements(raw, digest, [edit])
+        real_verify = verify_csv_bytes
+        verify_calls = 0
+        cleanup_calls = []
+
+        def fail_final_verify(source, current_plan, staged):
+            nonlocal verify_calls
+            verify_calls += 1
+            if verify_calls == 2:
+                raise CsvProfileError("VERIFY_FAILED")
+            return real_verify(source, current_plan, staged)
+
+        def fail_cleanup(temporary, published):
+            cleanup_calls.append((temporary, published))
+            self.assertIsNone(temporary)
+            self.assertIsNotNone(published)
+            self.assertTrue(Path(published).is_file())
+            raise CsvCleanupError((None,), 1)
+
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                patch("csv_canonical_v1.plan_csv_replacements", return_value=plan),
+                patch("csv_canonical_v1.verify_csv_bytes", side_effect=fail_final_verify),
+                patch("csv_canonical_v1.cleanup_paths", side_effect=fail_cleanup),
+            ):
+                with self.assertRaises(CsvCleanupError) as error:
+                    export_csv_file(raw, digest, [edit], directory)
+
+            self.assertEqual(error.exception.code, "OUTPUT_CLEANUP_FAILED")
+            self.assertEqual(error.exception.unresolved_count, 1)
+            self.assertEqual(verify_calls, 2)
+            self.assertEqual(len(cleanup_calls), 1)
+
     def test_temp_and_published_files_are_reopened_before_success(self):
         raw = b"kind,value\r\ncontact,secret@example.test\r\n"
         selected = "secret@example.test"
