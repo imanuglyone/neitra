@@ -123,9 +123,10 @@ function Stop-NeitraTrackedProcess([pscustomobject]$tracked) {
     }
 
     $currentPath = [string]$current.ExecutablePath
-    if (-not [string]::IsNullOrWhiteSpace($currentPath)) {
-        $currentPath = [IO.Path]::GetFullPath($currentPath)
+    if ([string]::IsNullOrWhiteSpace($currentPath)) {
+        throw "Cannot verify executable path for tracked process $($tracked.Name) with PID $($tracked.Id); keeping it tracked."
     }
+    $currentPath = [IO.Path]::GetFullPath($currentPath)
     $sameProcess = $current.Name -ceq $tracked.Name -and
         [string]::Equals([string]$current.CreationDate, [string]$tracked.CreationDate, [StringComparison]::Ordinal) -and
         [string]::Equals($currentPath, $tracked.Path, [StringComparison]::OrdinalIgnoreCase)
@@ -142,9 +143,10 @@ function Stop-NeitraTrackedProcess([pscustomobject]$tracked) {
             return
         }
         $currentPath = [string]$current.ExecutablePath
-        if (-not [string]::IsNullOrWhiteSpace($currentPath)) {
-            $currentPath = [IO.Path]::GetFullPath($currentPath)
+        if ([string]::IsNullOrWhiteSpace($currentPath)) {
+            throw "Cannot verify executable path for tracked process $($tracked.Name) with PID $($tracked.Id); keeping it tracked."
         }
+        $currentPath = [IO.Path]::GetFullPath($currentPath)
         $sameProcess = $current.Name -ceq $tracked.Name -and
             [string]::Equals([string]$current.CreationDate, [string]$tracked.CreationDate, [StringComparison]::Ordinal) -and
             [string]::Equals($currentPath, $tracked.Path, [StringComparison]::OrdinalIgnoreCase)
@@ -182,8 +184,9 @@ function Stop-NeitraTrackedProcesses([string]$installDir) {
     }
 }
 
-function Invoke-NeitraInstallerProcess([string]$filePath, [string]$action, [int]$timeoutSeconds) {
-    $process = Start-Process -FilePath $filePath -ArgumentList '/S' -PassThru
+function Invoke-NeitraInstallerProcess([string]$filePath, [string]$action, [int]$timeoutSeconds, [string[]]$additionalArguments = @()) {
+    $arguments = @('/S') + @($additionalArguments)
+    $process = Start-Process -FilePath $filePath -ArgumentList $arguments -PassThru
     if (-not $process.WaitForExit($timeoutSeconds * 1000)) {
         $taskkill = Join-Path $env:SystemRoot 'System32\taskkill.exe'
         if (Test-Path -LiteralPath $taskkill -PathType Leaf) {
@@ -278,10 +281,15 @@ if ($installers.Count -ne 1) {
     throw "Expected exactly one NSIS setup executable; found $($installers.Count)."
 }
 
-$installDir = $null
+$installDir = Join-Path ([IO.Path]::GetTempPath()) ("NeitraInstallerSmoke-" + [Guid]::NewGuid().ToString('N'))
+if (Test-Path -LiteralPath $installDir) {
+    throw 'The unique smoke installation directory already exists.'
+}
+$installStarted = $false
 $script:baselineProcesses = Get-NeitraProcessSnapshot
 try {
-    $installExitCode = Invoke-NeitraInstallerProcess $installers[0].FullName 'Silent NSIS installation' 180
+    $installStarted = $true
+    $installExitCode = Invoke-NeitraInstallerProcess -filePath $installers[0].FullName -action 'Silent NSIS installation' -timeoutSeconds 180 -additionalArguments @("/D=$installDir")
     if ($installExitCode -ne 0) {
         throw "Silent NSIS installation failed with exit code $installExitCode."
     }
@@ -298,9 +306,16 @@ try {
     if (-not $entries[0].PSObject.Properties['InstallLocation']) {
         throw 'The uninstall entry does not contain InstallLocation.'
     }
-    $installDir = ([string]$entries[0].InstallLocation).Trim().Trim('"')
-    if (-not [IO.Path]::IsPathFullyQualified($installDir)) {
-        throw "InstallLocation is not an absolute path: $installDir"
+    $registeredInstallDir = ([string]$entries[0].InstallLocation).Trim().Trim('"')
+    if (-not [IO.Path]::IsPathFullyQualified($registeredInstallDir)) {
+        throw "InstallLocation is not an absolute path: $registeredInstallDir"
+    }
+    if (-not [string]::Equals(
+        [IO.Path]::GetFullPath($registeredInstallDir),
+        [IO.Path]::GetFullPath($installDir),
+        [StringComparison]::OrdinalIgnoreCase
+    )) {
+        throw "The installer used '$registeredInstallDir' instead of the isolated smoke directory '$installDir'."
     }
 
     $mainExe = Join-Path $installDir 'neitra.exe'
@@ -398,10 +413,46 @@ finally {
                 throw 'Silent NSIS uninstallation left its registry entry, executables or shortcuts.'
             }
             Write-Host 'Silent NSIS uninstallation verified.'
-        } elseif (@(Get-NeitraInstallEntries).Count -ne 0) {
-            throw 'The install entry remains but its uninstaller is missing; cleanup failed.'
+        } elseif ($installStarted -and (Test-Path -LiteralPath $installDir -PathType Container)) {
+            # /D selected this unique, previously absent directory. If setup failed
+            # before creating an uninstaller, only this owned directory is removed.
+            $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
+            $expectedPrefix = $tempRoot + '\NeitraInstallerSmoke-'
+            $canonicalInstallDir = [IO.Path]::GetFullPath($installDir)
+            if (-not $canonicalInstallDir.StartsWith($expectedPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                throw 'Refusing to clean a partial installation outside the unique smoke temp directory.'
+            }
+
+            foreach ($shortcut in @(Get-NeitraShortcuts)) {
+                Remove-Item -LiteralPath $shortcut.FullName -Force -ErrorAction Stop
+            }
+            Remove-Item -LiteralPath $canonicalInstallDir -Recurse -Force -ErrorAction Stop
+            if (Test-Path -LiteralPath $canonicalInstallDir) {
+                throw 'The partial NSIS installation directory remains after cleanup.'
+            }
+
+            foreach ($entry in @(Get-NeitraInstallEntries)) {
+                if (-not $entry.PSObject.Properties['InstallLocation'] -or
+                    -not $entry.PSObject.Properties['PSPath']) {
+                    throw 'Cannot safely identify the stale uninstall entry for partial-install cleanup.'
+                }
+                $entryInstallDir = ([string]$entry.InstallLocation).Trim().Trim('"')
+                if (-not [IO.Path]::IsPathFullyQualified($entryInstallDir) -or
+                    -not [string]::Equals(
+                        [IO.Path]::GetFullPath($entryInstallDir),
+                        $canonicalInstallDir,
+                        [StringComparison]::OrdinalIgnoreCase
+                    )) {
+                    throw 'Refusing to remove an uninstall entry that does not point to the isolated smoke directory.'
+                }
+                Remove-Item -LiteralPath ([string]$entry.PSPath) -Recurse -Force -ErrorAction Stop
+            }
+            Write-Host "Removed partial NSIS installation at $canonicalInstallDir."
         }
 
+        if (@(Get-NeitraInstallEntries).Count -ne 0) {
+            throw 'An application uninstall entry remains after cleanup.'
+        }
         $remainingProcesses = @(Get-NeitraInstallProcesses $installDir)
         if ($remainingProcesses.Count -ne 0) {
             throw 'Neitra processes from the installation directory remain after uninstall.'
