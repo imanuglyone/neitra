@@ -1,0 +1,38 @@
+name: Engine regression
+
+on:
+  push:
+    branches: [main, "spike/**", "fix/**", "verify/**"]
+    paths:
+      - "engine/**"
+      - ".github/workflows/engine-tests.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "engine/**"
+      - ".github/workflows/engine-tests.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: engine-regression-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python-tests:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: x64
+
+      - name: Test engine
+        shell: pwsh
+        env:
+          PYTHONPATH: engine
+        run: python -m unittest discover -s engine/tests -v
