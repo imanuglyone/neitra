@@ -42,7 +42,7 @@ function Get-NeitraProcesses {
     foreach ($item in $items) {
         $executablePath = [string]$item.ExecutablePath
         if ([string]::IsNullOrWhiteSpace($executablePath)) {
-            continue
+            throw "Cannot verify executable path for process $($item.Name) with PID $($item.ProcessId)."
         }
         [pscustomobject]@{
             Id = [int]$item.ProcessId
