@@ -53,15 +53,17 @@ Command intended for local or CI execution:
 python -m unittest discover -s engine/tests -p test_csv_canonical_v1.py -v
 ```
 
-**Execution status:** Windows CI run #2 failed only because the test used incorrect indexes into the flattened `report.cells` list: the header occupies indexes 0–1, so the phone, negative value and formula test cells are at indexes 3, 5 and 7. The fix is recorded in [commit `2a4e931`](https://github.com/imanuglyone/neitra/commit/2a4e9311c31ca65cd4c525b007f19be80ef6ffd8). Run [#2](https://github.com/imanuglyone/neitra/actions/runs/36967973205) is the failed run on commit `20490779d29953c93815727340439d8ad0fe10d0`; it exposed this test-index issue.
+**Execution status:** Windows CI run [#2](https://github.com/imanuglyone/neitra/actions/runs/36967973205) failed only because test indexes ignored the two header cells: phone, negative value and formula are at flattened indexes 3, 5 and 7. The corrected assertions are in [commit `2a4e931`](https://github.com/imanuglyone/neitra/commit/2a4e9311c31ca65cd4c525b007f19be80ef6ffd8). Run [#3](https://github.com/imanuglyone/neitra/actions/runs/36968209121) passed on that commit: 48 engine tests passed, 1 skipped.
 
-Windows CI run [#3](https://github.com/imanuglyone/neitra/actions/runs/36968209121) passed on commit [`2a4e931`](https://github.com/imanuglyone/neitra/commit/2a4e9311c31ca65cd4c525b007f19be80ef6ffd8): 48 engine tests passed, 1 skipped. This is evidence for this branch's current engine test suite and spike tests only. It does not establish product support, production protocol integration, target-application CSV behavior, or independent-verifier assurance.
+The first hardening run [#4](https://github.com/imanuglyone/neitra/actions/runs/36968963276) failed to import the spike because the helper-removal edit left a marker adjacent to `def export_csv_file`; [commit `7c63027`](https://github.com/imanuglyone/neitra/commit/7c630270b622ee0a46d2da787c02242a5ce26ea0) removed it and added a persistent unlink-refusal test. Run [#5](https://github.com/imanuglyone/neitra/actions/runs/36969108502) ran 51 tests but failed the existing source-size-limit test: the new default argument captured `MAX_BYTES` at import time, so its patched limit was ignored. [Commit `9706ed6`](https://github.com/imanuglyone/neitra/commit/9706ed6cfe34e19fb8eb98c2763b920f39ed3158) resolves the default at runtime.
+
+Windows CI run [#6](https://github.com/imanuglyone/neitra/actions/runs/36969218128) passed on commit [`9706ed6`](https://github.com/imanuglyone/neitra/commit/9706ed6cfe34e19fb8eb98c2763b920f39ed3158): 51 engine tests passed, 1 skipped. This verifies the isolated branch tests only. It does not establish product support, production protocol integration, target-application CSV behavior, or independent-verifier assurance.
 
 ## Remaining questions
 
 1. Does the product keep the strict UTF-8/no-BOM, comma/CRLF, rectangular profile as a first CSV slice, with other dialects rejected?
 2. Must exported CSV be demonstrated safe to open in Excel and LibreOffice, or is the first output only a text CSV with a clear warning?
 3. Can formula-like risk cells only be fully redacted until target-app tests establish a safer alternative?
-4. Are 20,000 cells and the 6 MiB response budget acceptable after measuring worst-case JSON and findings volume on the target PC?
+4. Are 20,000 cells, the 6 MiB response budget and the 16 MiB output budget acceptable after measuring worst-case inventory, findings and transformed output on target PCs?
 
 Even if this spike passes its tests, CSV must not be described as supported until a separately versioned v3 contract, detector mapping, Rust selected-path/output grants, CSV table preview and Windows installed-sidecar tests are implemented and reviewed.
