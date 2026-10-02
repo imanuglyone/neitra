@@ -1,6 +1,6 @@
 # Verify the actual NSIS installation on a disposable Windows CI runner.
-# This checks installed files, shortcuts and the sidecar. A CI runner with
-# WebView2 already present does not prove installation without that runtime.
+# This checks installed files, shortcuts, the sidecar and uninstall cleanup.
+# A CI runner with WebView2 already present does not prove installation without that runtime.
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -16,6 +16,9 @@ if ($config.bundle.windows.webviewInstallMode.type -ne 'offlineInstaller') {
 $programsDir = [Environment]::GetFolderPath('Programs')
 $desktopDir = [Environment]::GetFolderPath('DesktopDirectory')
 $shortcutName = "$($config.productName).lnk"
+$uninstallRoot = 'Registry::HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Uninstall'
+$script:baselineProcesses = @{}
+$script:trackedProcesses = @{}
 
 function Get-NeitraStartShortcuts {
     if (Test-Path -LiteralPath $programsDir) {
@@ -34,24 +37,166 @@ function Get-NeitraShortcuts {
     Get-NeitraDesktopShortcuts
 }
 
-function Assert-NeitraShortcuts([string]$mainExe) {
-    $startShortcuts = @(Get-NeitraStartShortcuts)
-    if ($startShortcuts.Count -ne 1) {
-        throw "Expected one per-user Start menu shortcut; found $($startShortcuts.Count)."
-    }
-    # Desktop shortcut is checked when present. The interactive installer lets
-    # the user choose it, while silent-mode behavior can vary by Tauri version.
-    $shortcuts = @(Get-NeitraShortcuts)
-    $shell = New-Object -ComObject WScript.Shell
-    foreach ($shortcut in $shortcuts) {
-        $target = $shell.CreateShortcut($shortcut.FullName).TargetPath
-        if (-not [string]::Equals($target, $mainExe, [StringComparison]::OrdinalIgnoreCase)) {
-            throw "Shortcut $($shortcut.FullName) targets $target instead of $mainExe"
+function Get-NeitraProcesses {
+    $items = @(Get-CimInstance -ClassName Win32_Process -Filter "Name = 'neitra.exe' OR Name = 'neitra-engine.exe'")
+    foreach ($item in $items) {
+        $executablePath = [string]$item.ExecutablePath
+        if ([string]::IsNullOrWhiteSpace($executablePath)) {
+            continue
+        }
+        [pscustomobject]@{
+            Id = [int]$item.ProcessId
+            Name = [string]$item.Name
+            CreationDate = [string]$item.CreationDate
+            Path = [IO.Path]::GetFullPath($executablePath)
         }
     }
 }
 
-$uninstallRoot = 'Registry::HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Uninstall'
+function Get-NeitraProcessSnapshot {
+    $snapshot = @{}
+    foreach ($process in @(Get-NeitraProcesses)) {
+        $snapshot[[string]$process.Id] = $process
+    }
+    return $snapshot
+}
+
+function Test-NeitraProcessIsNew([pscustomobject]$process, [hashtable]$snapshot) {
+    $key = [string]$process.Id
+    if ($snapshot.ContainsKey($key) -and
+        [string]::Equals([string]$snapshot[$key].CreationDate, [string]$process.CreationDate, [StringComparison]::Ordinal)) {
+        return $false
+    }
+    if ($script:baselineProcesses.ContainsKey($key) -and
+        [string]::Equals([string]$script:baselineProcesses[$key].CreationDate, [string]$process.CreationDate, [StringComparison]::Ordinal)) {
+        return $false
+    }
+    return $true
+}
+
+function Get-NeitraInstallProcesses([string]$installDir) {
+    $mainExe = [IO.Path]::GetFullPath((Join-Path $installDir 'neitra.exe'))
+    $sidecar = [IO.Path]::GetFullPath((Join-Path $installDir 'neitra-engine.exe'))
+    foreach ($process in @(Get-NeitraProcesses)) {
+        if ([string]::Equals($process.Path, $mainExe, [StringComparison]::OrdinalIgnoreCase) -or
+            [string]::Equals($process.Path, $sidecar, [StringComparison]::OrdinalIgnoreCase)) {
+            $process
+        }
+    }
+}
+
+function Register-NeitraInstallProcesses([string]$installDir) {
+    foreach ($process in @(Get-NeitraInstallProcesses $installDir)) {
+        if (Test-NeitraProcessIsNew $process $script:baselineProcesses) {
+            $script:trackedProcesses[[string]$process.Id] = $process
+        }
+    }
+}
+
+function Wait-NeitraMainProcess([string]$mainExe, [string]$installDir, [hashtable]$beforeLaunch) {
+    $expectedPath = [IO.Path]::GetFullPath($mainExe)
+    $deadline = [DateTime]::UtcNow.AddSeconds(30)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        foreach ($process in @(Get-NeitraInstallProcesses $installDir)) {
+            if ($process.Name -ieq 'neitra.exe' -and
+                [string]::Equals($process.Path, $expectedPath, [StringComparison]::OrdinalIgnoreCase) -and
+                (Test-NeitraProcessIsNew $process $beforeLaunch)) {
+                $script:trackedProcesses[[string]$process.Id] = $process
+                return $process
+            }
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    throw "Launching a product shortcut did not start neitra.exe from $expectedPath within 30 seconds."
+}
+
+function Get-NeitraProcessById([int]$processId) {
+    Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $processId" -ErrorAction SilentlyContinue
+}
+
+function Stop-NeitraTrackedProcess([pscustomobject]$tracked) {
+    $key = [string]$tracked.Id
+    $current = Get-NeitraProcessById $tracked.Id
+    if ($null -eq $current) {
+        [void]$script:trackedProcesses.Remove($key)
+        return
+    }
+
+    $currentPath = [string]$current.ExecutablePath
+    if (-not [string]::IsNullOrWhiteSpace($currentPath)) {
+        $currentPath = [IO.Path]::GetFullPath($currentPath)
+    }
+    $sameProcess = $current.Name -ceq $tracked.Name -and
+        [string]::Equals([string]$current.CreationDate, [string]$tracked.CreationDate, [StringComparison]::Ordinal) -and
+        [string]::Equals($currentPath, $tracked.Path, [StringComparison]::OrdinalIgnoreCase)
+    if (-not $sameProcess) {
+        [void]$script:trackedProcesses.Remove($key)
+        return
+    }
+
+    Stop-Process -Id $tracked.Id -Force -ErrorAction Stop
+    for ($attempt = 0; $attempt -lt 40; $attempt++) {
+        $current = Get-NeitraProcessById $tracked.Id
+        if ($null -eq $current) {
+            [void]$script:trackedProcesses.Remove($key)
+            return
+        }
+        $currentPath = [string]$current.ExecutablePath
+        if (-not [string]::IsNullOrWhiteSpace($currentPath)) {
+            $currentPath = [IO.Path]::GetFullPath($currentPath)
+        }
+        $sameProcess = $current.Name -ceq $tracked.Name -and
+            [string]::Equals([string]$current.CreationDate, [string]$tracked.CreationDate, [StringComparison]::Ordinal) -and
+            [string]::Equals($currentPath, $tracked.Path, [StringComparison]::OrdinalIgnoreCase)
+        if (-not $sameProcess) {
+            [void]$script:trackedProcesses.Remove($key)
+            return
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    throw "Tracked process $($tracked.Name) with PID $($tracked.Id) did not stop within 10 seconds."
+}
+
+function Stop-NeitraTrackedProcesses([string]$installDir) {
+    Register-NeitraInstallProcesses $installDir
+
+    $mainProcesses = @($script:trackedProcesses.Values | Where-Object { $_.Name -ieq 'neitra.exe' })
+    foreach ($process in $mainProcesses) {
+        Stop-NeitraTrackedProcess $process
+    }
+
+    # A sidecar may be created just after the GUI process exits. Observe briefly,
+    # register only new processes from this installation directory, then stop them.
+    $deadline = [DateTime]::UtcNow.AddSeconds(5)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        Register-NeitraInstallProcesses $installDir
+        Start-Sleep -Milliseconds 250
+    }
+    Register-NeitraInstallProcesses $installDir
+
+    foreach ($process in @($script:trackedProcesses.Values)) {
+        Stop-NeitraTrackedProcess $process
+    }
+    if ($script:trackedProcesses.Count -ne 0) {
+        throw 'One or more tracked Neitra processes remain after cleanup.'
+    }
+}
+
+function Invoke-NeitraInstallerProcess([string]$filePath, [string]$action, [int]$timeoutSeconds) {
+    $process = Start-Process -FilePath $filePath -ArgumentList '/S' -PassThru
+    if (-not $process.WaitForExit($timeoutSeconds * 1000)) {
+        $taskkill = Join-Path $env:SystemRoot 'System32\taskkill.exe'
+        if (Test-Path -LiteralPath $taskkill -PathType Leaf) {
+            & $taskkill /PID "$($process.Id)" /T /F *> $null
+        } else {
+            Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+        }
+        [void]$process.WaitForExit(10000)
+        throw "$action timed out after $timeoutSeconds seconds."
+    }
+    $process.Refresh()
+    return [int]$process.ExitCode
+}
 
 function Get-NeitraInstallEntries {
     if (-not (Test-Path -LiteralPath $uninstallRoot)) {
@@ -71,6 +216,56 @@ function Get-NeitraInstallEntries {
     return $matching
 }
 
+function Invoke-NeitraShortcut([System.IO.FileInfo]$shortcut, [string]$mainExe, [string]$installDir) {
+    $beforeLaunch = Get-NeitraProcessSnapshot
+    $shell = $null
+    $link = $null
+    try {
+        $shell = New-Object -ComObject WScript.Shell
+        $link = $shell.CreateShortcut($shortcut.FullName)
+        $target = [string]$link.TargetPath
+        $arguments = [string]$link.Arguments
+        $workingDirectory = [string]$link.WorkingDirectory
+        $description = [string]$link.Description
+        $iconLocation = [string]$link.IconLocation
+        $item = Get-Item -LiteralPath $shortcut.FullName
+        Write-Host "Shortcut: $($shortcut.FullName)"
+        Write-Host "  TargetPath='$target'; Arguments='$arguments'; WorkingDirectory='$workingDirectory'; Description='$description'; IconLocation='$iconLocation'"
+        Write-Host "  Length=$($item.Length); LastWriteTimeUtc=$($item.LastWriteTimeUtc.ToString('o'))"
+        if (-not [string]::IsNullOrWhiteSpace($target) -and
+            -not [string]::Equals($target, $mainExe, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Shortcut $($shortcut.FullName) targets '$target' instead of '$mainExe'."
+        }
+        if ([string]::IsNullOrWhiteSpace($target)) {
+            Write-Host 'Shortcut target metadata is blank; verifying its actual launch path.'
+        }
+    } finally {
+        if ($link -and [Runtime.InteropServices.Marshal]::IsComObject($link)) {
+            [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($link)
+        }
+        if ($shell -and [Runtime.InteropServices.Marshal]::IsComObject($shell)) {
+            [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell)
+        }
+    }
+
+    Start-Process -FilePath $shortcut.FullName | Out-Null
+    $launched = Wait-NeitraMainProcess $mainExe $installDir $beforeLaunch
+    Write-Host "Shortcut launch verified: PID=$($launched.Id), ExecutablePath=$($launched.Path)"
+    Stop-NeitraTrackedProcesses $installDir
+}
+
+function Assert-NeitraShortcuts([string]$mainExe, [string]$installDir) {
+    $startShortcuts = @(Get-NeitraStartShortcuts)
+    if ($startShortcuts.Count -ne 1) {
+        throw "Expected one per-user Start menu shortcut; found $($startShortcuts.Count)."
+    }
+    # Desktop shortcut is checked when present because the installer lets the
+    # user choose it and silent-mode behavior can vary by Tauri version.
+    foreach ($shortcut in @(Get-NeitraShortcuts)) {
+        Invoke-NeitraShortcut $shortcut $mainExe $installDir
+    }
+}
+
 if (@(Get-NeitraInstallEntries).Count -ne 0) {
     throw 'The CI runner already has this application version installed.'
 }
@@ -84,10 +279,11 @@ if ($installers.Count -ne 1) {
 }
 
 $installDir = $null
+$script:baselineProcesses = Get-NeitraProcessSnapshot
 try {
-    $install = Start-Process -FilePath $installers[0].FullName -ArgumentList '/S' -Wait -PassThru
-    if ($install.ExitCode -ne 0) {
-        throw "Silent NSIS installation failed with exit code $($install.ExitCode)."
+    $installExitCode = Invoke-NeitraInstallerProcess $installers[0].FullName 'Silent NSIS installation' 180
+    if ($installExitCode -ne 0) {
+        throw "Silent NSIS installation failed with exit code $installExitCode."
     }
 
     $entries = @()
@@ -119,7 +315,7 @@ try {
     if (-not (Test-Path -LiteralPath $installedRuntime -PathType Container)) {
         throw "The installed package is missing $installedRuntime"
     }
-    Assert-NeitraShortcuts $mainExe
+    Assert-NeitraShortcuts $mainExe $installDir
 
     $stagedSidecar = 'src-tauri/binaries/neitra-engine-x86_64-pc-windows-msvc.exe'
     if ((Get-FileHash -LiteralPath $stagedSidecar -Algorithm SHA256).Hash -ne
@@ -152,12 +348,33 @@ try {
     Write-Host "Installed NSIS package and sidecar verified at $installDir"
 }
 finally {
-    if ($installDir) {
+    if ([string]::IsNullOrWhiteSpace($installDir)) {
+        $cleanupEntries = @(Get-NeitraInstallEntries)
+        if ($cleanupEntries.Count -eq 1) {
+            if (-not $cleanupEntries[0].PSObject.Properties['InstallLocation']) {
+                throw 'Cannot safely recover InstallLocation for cleanup.'
+            }
+            $recoveredDir = ([string]$cleanupEntries[0].InstallLocation).Trim().Trim('"')
+            if (-not [IO.Path]::IsPathFullyQualified($recoveredDir)) {
+                throw 'Cannot safely recover an absolute InstallLocation for cleanup.'
+            }
+            $installDir = $recoveredDir
+        } elseif ($cleanupEntries.Count -gt 1) {
+            throw 'Cannot safely identify a unique install location for cleanup.'
+        }
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($installDir)) {
+        # Last bounded process scan before uninstall. Only processes whose PID,
+        # name, creation time and executable path match a new install process
+        # can be stopped by Stop-NeitraTrackedProcesses.
+        Stop-NeitraTrackedProcesses $installDir
+
         $uninstaller = Join-Path $installDir 'uninstall.exe'
         if (Test-Path -LiteralPath $uninstaller -PathType Leaf) {
-            $remove = Start-Process -FilePath $uninstaller -ArgumentList '/S' -Wait -PassThru
-            if ($remove.ExitCode -ne 0) {
-                throw "Silent NSIS uninstallation failed with exit code $($remove.ExitCode)."
+            $removeExitCode = Invoke-NeitraInstallerProcess $uninstaller 'Silent NSIS uninstallation' 120
+            if ($removeExitCode -ne 0) {
+                throw "Silent NSIS uninstallation failed with exit code $removeExitCode."
             }
             for ($attempt = 0; $attempt -lt 30; $attempt++) {
                 if (@(Get-NeitraInstallEntries).Count -eq 0 -and
@@ -175,6 +392,8 @@ finally {
                 throw 'Silent NSIS uninstallation left its registry entry, executables or shortcuts.'
             }
             Write-Host 'Silent NSIS uninstallation verified.'
+        } elseif (@(Get-NeitraInstallEntries).Count -ne 0) {
+            throw 'The install entry remains but its uninstaller is missing; cleanup failed.'
         }
     }
 }
