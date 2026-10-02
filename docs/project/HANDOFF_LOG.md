@@ -1,6 +1,6 @@
 # HANDOFF_LOG — журнал передачи и приёмки
 
-Версия 1.5, 02.10.2026. Зафиксированы run #9, ревью ярлыка, новый fail-closed installer smoke и форматный аудит; CI по свежим коммитам ещё выполняется.
+Версия 1.6, 02.10.2026. Зафиксированы successful run #14, isolated CSV spike и открытое review аварийной очистки installer smoke.
 
 | Дата | ID задачи | Версия входа | Полученный результат/файл | Проверка доказательств и совместимости | Решение | Изменения в проекте |
 |---|---|---|---|---|---|---|
@@ -62,6 +62,10 @@
 | 02.10.2026 | CSV-PROTO-SPIKE-001 | Актуальный main c8ec62c, CSV contract draft, CSV prototype findings | Субагент csv_profile_review, implementation branch request | Назначен isolated parser/verifier spike на ветке spike/csv-canonical-v1; только новый Python prototype, тесты и отдельный report, без Rust/UI/production protocol и без main merge. Branch/commit и результаты пока ожидаются. | В работе. | CSV-CONTRACT-001; независим от V2-WIN run #14 и не открывает поддержку CSV. |
 | 02.10.2026 | INST-WIN-ACCEPT-PLAN-001 | WINDOWS_SMOKE.md, DELIVERY.md, run #10 artifact | Субагент installer_review, read-only checklist | Подготовлен чек-лист целевого приёмочного теста: подписать run/hash/Windows build/user права/WebView2/network/hardware; проверить обычный wizard, clean offline no-WebView2 snapshot, GUI→sidecar на TXT и узком DOCX, неизменность source, timing/RAM и uninstall без удаления outputs. CI не закрывает эти пункты. | Принято как план теста, фактическая ручная приёмка не выполнена. | INST-WIN-ACCEPT-001, DOCX-TARGET-001, R-008/R-032. |
 
+
+| 02.10.2026 | V2-WIN-001 / RUN-14 | Commit c8ec62c; Windows Server 2022 x64 runner | GitHub Actions run 36966082844; artifact 11209777378 | 40 Python tests run, 1 skipped; frontend, Rust deps/tests, NSIS build and installed-package smoke succeeded. Unique-temp install; Start Menu/Desktop shortcuts launched installed exe; staged/installed sidecar and _internal hashes matched; frozen sidecar smoke and silent uninstall passed. Installer 214.33 MiB; artifact ZIP SHA-256 f76ae01abc6abb6362d22b3091fca9208667493cd35001fb5cdb2b96ab062a85. | **Принято как green CI installed-package gate для snapshot c8ec62c**, unsigned diagnostic artifact; не заменяет clean/offline/manual target PC acceptance. | V2-WIN-001, R-030/R-032/R-037; DOCX-TARGET-001 остаётся. |
+| 02.10.2026 | V2-WIN-CLEANUP-REVIEW-002 | ci/windows_installer_smoke.ps1 at c8ec62c | Субагент windows_smoke_independent_review, read-only state review | Подтверждён bounded wait для transient пустого ExecutablePath. Найден отдельный fail-open cleanup path: catch сохраняет ошибку остановки как warning, но finally всё равно запускает uninstaller; missing/invalid identity fields и CIM failures требуют fail-closed treatment. Изолированный fix поручен новой ветке, main не меняется. | **На доработку:** обычный run #14 успешен, fault branches не приняты и не покрыты. | V2-WIN-CLEANUP-FAULT-001, R-037. |
+| 02.10.2026 | CSV-PROTO-SPIKE-001 | Base c8ec62c; spike/csv-canonical-v1 commit e31d498 | Субагент csv_profile_review; GitHub compare подтверждает ровно три добавленных файла | Созданы bounded parser/planner, tests и report. Код не wired to app, contract v3 не менялся. Локальные tests не запускались из-за зависающей shell; статический independent review и Windows CI впереди. | **Принято частично как артефакт исследования**, не как готовый или поддерживаемый формат. | CSV-CONTRACT-001, CSV-PROFILE-001, R-033/R-034. |
 
 ## Протокол возврата
 
