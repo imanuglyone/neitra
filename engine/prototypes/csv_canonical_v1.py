@@ -358,6 +358,12 @@ def _expected_rows(
             for r in range(inspection.row_count)]
     edits = tuple(edits)
     risk_cells = tuple(risk_cells_to_redact)
+    if any(
+        not isinstance(coordinate, tuple) or len(coordinate) != 2
+        or type(coordinate[0]) is not int or type(coordinate[1]) is not int
+        for coordinate in risk_cells
+    ):
+        raise CsvProfileError("EDIT_INVALID")
     if len(set(risk_cells)) != len(risk_cells):
         raise CsvProfileError("EDIT_INVALID")
     if set(risk_cells) != set(inspection.risk_cells):
