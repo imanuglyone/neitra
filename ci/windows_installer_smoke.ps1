@@ -142,17 +142,23 @@ function Stop-NeitraTrackedProcess([pscustomobject]$tracked) {
             [void]$script:trackedProcesses.Remove($key)
             return
         }
-        $currentPath = [string]$current.ExecutablePath
-        if ([string]::IsNullOrWhiteSpace($currentPath)) {
-            throw "Cannot verify executable path for tracked process $($tracked.Name) with PID $($tracked.Id); keeping it tracked."
-        }
-        $currentPath = [IO.Path]::GetFullPath($currentPath)
-        $sameProcess = $current.Name -ceq $tracked.Name -and
-            [string]::Equals([string]$current.CreationDate, [string]$tracked.CreationDate, [StringComparison]::Ordinal) -and
-            [string]::Equals($currentPath, $tracked.Path, [StringComparison]::OrdinalIgnoreCase)
-        if (-not $sameProcess) {
+        $sameProcessIdentity = $current.Name -ceq $tracked.Name -and
+            [string]::Equals([string]$current.CreationDate, [string]$tracked.CreationDate, [StringComparison]::Ordinal)
+        if (-not $sameProcessIdentity) {
             [void]$script:trackedProcesses.Remove($key)
             return
+        }
+
+        $currentPath = [string]$current.ExecutablePath
+        if ([string]::IsNullOrWhiteSpace($currentPath)) {
+            # CIM can temporarily omit this field while a verified process is
+            # terminating. Keep its PID tracked and wait for disappearance.
+            Start-Sleep -Milliseconds 250
+            continue
+        }
+        $currentPath = [IO.Path]::GetFullPath($currentPath)
+        if (-not [string]::Equals($currentPath, $tracked.Path, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Executable path changed for tracked process $($tracked.Name) with PID $($tracked.Id); keeping it tracked."
         }
         Start-Sleep -Milliseconds 250
     }
