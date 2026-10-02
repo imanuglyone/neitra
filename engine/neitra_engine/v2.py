@@ -19,7 +19,13 @@ import uuid
 import zipfile
 
 from .core import _findings as detect_findings
-from .docx_minimal import DocxInspection, DocxInspectionError, inspect_docx
+from .docx_minimal import (
+    DocxInspection,
+    DocxInspectionError,
+    TextSegment,
+    inspect_docx,
+    verify_minimal_text_projection,
+)
 
 V = 2
 PROFILE = "docx.inventory-only.v1"
@@ -101,13 +107,14 @@ def _node(
     kind: str, declared: str | None, detected: str | None,
     size: int | None, digest: str | None, visibility: str,
     coverage: str, code: str | None,
+    extractor: str = "docx.inventory-gate.v1",
 ) -> dict[str, Any]:
     return {
         "id": ident, "parent_id": parent, "structural_path": path,
         "ordinal": ordinal, "kind": kind, "declared_type": declared,
         "detected_type": detected, "size": size, "sha256": digest,
         "visibility": visibility, "coverage": coverage,
-        "extractor": "docx.inventory-gate.v1", "block_code": code, "links": [],
+        "extractor": extractor, "block_code": code, "links": [],
     }
 
 
@@ -146,8 +153,9 @@ def _verified_inventory(
         ident="source-name", parent="root", path="/source-filename", ordinal=0,
         kind="filename", declared="text", detected="unicode_text",
         size=len(source_name.encode("utf-8")), digest=None, visibility="metadata",
-        coverage="inspected" if eligible else "unsupported",
+        coverage="excluded_by_policy" if eligible else "unsupported",
         code=None if eligible else "FILENAME_NOT_SCANNED",
+        extractor="generic-output-name.v1" if eligible else "docx.inventory-gate.v1",
     )
     nodes = [root, filename]
     id_by_path: dict[str, str] = {}
@@ -311,6 +319,47 @@ def _replace(text: str, spans: list[dict[str, Any]], findings: list[dict[str, An
     return "".join(pieces)
 
 
+def _independent_expected_output(
+    source_text: str, spans: list[dict[str, Any]], findings: list[dict[str, Any]],
+    choices: dict[str, str],
+) -> str:
+    """Reconstruct reviewed edits with a reverse code-point replacement pass."""
+    by_id = {span["id"]: span for span in spans}
+    if len(by_id) != len(spans) or set(choices) != {item["id"] for item in findings}:
+        _fail("VERIFY_FAILED", "Проверка карты текста не пройдена.")
+    edits: list[tuple[int, int, str]] = []
+    for finding in findings:
+        span_ids = finding.get("span_ids")
+        if not isinstance(span_ids, list) or len(span_ids) != 1 or span_ids[0] not in by_id:
+            _fail("VERIFY_FAILED", "Проверка карты текста не пройдена.")
+        span = by_id[span_ids[0]]
+        start, end = span["start"], span["end"]
+        action = choices[finding["id"]]
+        if type(start) is not int or type(end) is not int or not (0 <= start < end <= len(source_text)):
+            _fail("VERIFY_FAILED", "Проверка карты текста не пройдена.")
+        edits.append((start, end, action))
+    ordered = sorted(edits)
+    if any(ordered[index][0] < ordered[index - 1][1] for index in range(1, len(ordered))):
+        _fail("VERIFY_FAILED", "Проверка карты текста не пройдена.")
+    characters = list(source_text)
+    for start, end, action in reversed(ordered):
+        if action == "redact":
+            characters[start:end] = list("[СКРЫТО]")
+        elif action != "keep":
+            _fail("VERIFY_FAILED", "Проверка карты текста не пройдена.")
+    return "".join(characters)
+
+
+def _reject_conflicting_duplicate_decisions(
+    findings: list[dict[str, Any]], choices: dict[str, str],
+) -> None:
+    actions_by_value: dict[str, set[str]] = {}
+    for finding in findings:
+        actions_by_value.setdefault(finding["value"], set()).add(choices[finding["id"]])
+    if any(len(actions) > 1 for actions in actions_by_value.values()):
+        _fail("VERIFY_FAILED", "Одинаковые значения получили разные решения; экспорт заблокирован.")
+
+
 def _check_parts(manifest: dict[str, Any]) -> list[dict[str, Any]]:
     checks: list[dict[str, Any]] = []
     for node in manifest["nodes"]:
@@ -319,7 +368,9 @@ def _check_parts(manifest: dict[str, Any]) -> list[dict[str, Any]]:
         if node["kind"] == "zip_entry" and node["structural_path"] == "/word/document.xml":
             checks.append({
                 "source_surface_id": node["id"], "disposition": "replaced_verified",
-                "output_surface_ids": ["out-txt"], "checks": ["text-map.v1"],
+                "output_surface_ids": ["out-txt"],
+                "checks": ["source-text-projection.v1", "independent-text-transform.v1",
+                           "reopened-output-equality.v1"],
             })
         else:
             checks.append({
@@ -332,8 +383,10 @@ def _check_parts(manifest: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _write_verified_txt(
-    directory: Path, source: Path, source_hash: str, result: str,
-    selected_values: set[str], manifest: dict[str, Any],
+    directory: Path, source: Path, source_hash: str, source_text: str,
+    source_segments: tuple[TextSegment, ...], result: str,
+    spans: list[dict[str, Any]], findings: list[dict[str, Any]], choices: dict[str, str],
+    manifest: dict[str, Any],
 ) -> tuple[Path, str, int]:
     staged: Path | None = None
     published: Path | None = None
@@ -347,10 +400,22 @@ def _write_verified_txt(
             stream.write(raw)
             stream.flush()
             os.fsync(stream.fileno())
+        # Reopen the DOCX and rebuild its text with an independent traversal;
+        # then compare the candidate against a reverse-edit reconstruction.
+        source_raw, current_source_hash = _source(source)
+        if current_source_hash != source_hash:
+            _fail("SOURCE_CHANGED", "Исходный файл изменился до сохранения.")
+        try:
+            projected, projected_segments = verify_minimal_text_projection(source_raw)
+        except DocxInspectionError as exc:
+            raise V2Error("VERIFY_FAILED", "Проверка исходной карты текста не пройдена.") from exc
+        if projected != source_text or projected_segments != source_segments:
+            _fail("VERIFY_FAILED", "Проверка исходной карты текста не пройдена.")
+        expected = _independent_expected_output(projected, spans, findings, choices)
         # A new UTF-8 parse is intentionally independent of the DOCX reader.
         checked = staged.read_bytes()
         decoded = checked.decode("utf-8", errors="strict")
-        if checked != raw or decoded != result or any(value in decoded for value in selected_values):
+        if checked != raw or decoded != result or decoded != expected:
             _fail("VERIFY_FAILED", "Проверка результата не пройдена.")
         if hashlib.sha256(_source(source)[0]).hexdigest() != source_hash:
             _fail("SOURCE_CHANGED", "Исходный файл изменился до сохранения.")
@@ -414,19 +479,21 @@ def _export(request: dict[str, Any]) -> dict[str, Any]:
     choices = _decisions(request["decisions"])
     if set(choices) != {finding["id"] for finding in findings}:
         _fail("INVALID_DECISIONS", "Требуются решения для всех находок.")
+    _reject_conflicting_duplicate_decisions(findings, choices)
     target_dir = _absolute(request["output_dir"])
     if not target_dir.is_dir() or path == target_dir:
         _fail("INVALID_OUTPUT_DIR", "Папка результата недоступна.")
     assert len(texts) == 1
     replacement = _replace(inspection.text, spans, findings, choices)
-    selected = {finding["value"] for finding in findings if choices[finding["id"]] == "redact"}
     target, digest, residual = _write_verified_txt(
-        target_dir, path, source_hash, replacement, selected, manifest,
+        target_dir, path, source_hash, inspection.text, inspection.segments, replacement,
+        spans, findings, choices, manifest,
     )
     check = {
         "status": "passed", "source_sha256": source_hash,
         "output_sha256": digest, "output_profile": OUTPUT_PROFILE,
-        "verifier": "txt.reparse.v1+source-inventory.v1", "reopened": True,
+        "verifier": "docx.source-text-projection.v1+txt.independent-transform.v1+txt.reopen.v1+source-inventory.v1",
+        "reopened": True,
         "part_checks": _check_parts(manifest), "residual_findings": residual,
         "declared_losses": [LOSS_POLICY], "failure_codes": [],
     }

@@ -443,6 +443,112 @@ def _strict_minimal_text(raw_parts: dict[str, bytes]) -> tuple[str, tuple[TextSe
     return "".join(pieces), tuple(segments)
 
 
+def verify_minimal_text_projection(raw: bytes) -> tuple[str, tuple[TextSegment, ...]]:
+    """Re-open a DOCX and independently rebuild its text and source map.
+
+    This traversal does not call ``_strict_minimal_text`` or reuse the
+    inspection's text/ranges. It validates the tiny package again, reads the
+    body XML from the supplied byte snapshot, then independently counts each
+    text node and paragraph separator.
+    """
+    try:
+        with zipfile.ZipFile(BytesIO(raw)) as archive:
+            infos = archive.infolist()
+            names = [item.filename for item in infos]
+            if len(names) != 3 or len(set(names)) != 3 or set(names) != _MINIMAL_PARTS:
+                raise DocxInspectionError("PART_SET_UNSUPPORTED")
+            raw_parts = {item.filename: _read_bounded(archive, item) for item in infos}
+
+        types = _strict_xml(raw_parts["[Content_Types].xml"])
+        expected_types = {
+            ("default", "rels", "application/vnd.openxmlformats-package.relationships+xml"),
+            ("default", "xml", "application/xml"),
+            ("override", "/word/document.xml", MAIN_CT),
+        }
+        if (types.tag != f"{{{CT_NS}}}Types" or types.attrib or
+                (types.text and types.text.strip()) or len(types) != 3):
+            raise DocxInspectionError("CONTENT_TYPES_UNSUPPORTED")
+        descriptors: set[tuple[str, str, str]] = set()
+        for item in types:
+            if item.tag == f"{{{CT_NS}}}Default" and set(item.attrib) == {"Extension", "ContentType"}:
+                descriptors.add(("default", item.attrib["Extension"], item.attrib["ContentType"]))
+            elif item.tag == f"{{{CT_NS}}}Override" and set(item.attrib) == {"PartName", "ContentType"}:
+                descriptors.add(("override", item.attrib["PartName"], item.attrib["ContentType"]))
+            else:
+                raise DocxInspectionError("CONTENT_TYPES_UNSUPPORTED")
+            if list(item) or item.text or (item.tail and item.tail.strip()):
+                raise DocxInspectionError("CONTENT_TYPES_UNSUPPORTED")
+        if descriptors != expected_types:
+            raise DocxInspectionError("CONTENT_TYPES_UNSUPPORTED")
+
+        rels = _strict_xml(raw_parts["_rels/.rels"])
+        if (rels.tag != f"{{{REL_NS}}}Relationships" or rels.attrib or
+                (rels.text and rels.text.strip()) or len(rels) != 1):
+            raise DocxInspectionError("RELATIONSHIPS_UNSUPPORTED")
+        relation = rels[0]
+        if (relation.tag != f"{{{REL_NS}}}Relationship" or
+                set(relation.attrib) != {"Id", "Type", "Target"} or
+                not relation.get("Id") or relation.get("Type") != OFFICE_REL + "officeDocument" or
+                relation.get("Target") != "word/document.xml" or list(relation) or
+                relation.text or (relation.tail and relation.tail.strip())):
+            raise DocxInspectionError("RELATIONSHIPS_UNSUPPORTED")
+
+        document = _strict_xml(raw_parts["word/document.xml"])
+        if (document.tag != f"{{{_W}}}document" or document.attrib or len(document) != 1 or
+                (document.text and document.text.strip())):
+            raise DocxInspectionError("DOCUMENT_GRAMMAR_UNSUPPORTED")
+        body = document[0]
+        if (body.tag != f"{{{_W}}}body" or body.attrib or not len(body) or
+                (body.text and body.text.strip())):
+            raise DocxInspectionError("DOCUMENT_GRAMMAR_UNSUPPORTED")
+
+        pieces: list[str] = []
+        segments: list[TextSegment] = []
+        cursor = 0
+        node_index = 0
+        for paragraph_index, paragraph in enumerate(body):
+            if (paragraph.tag != f"{{{_W}}}p" or paragraph.attrib or not len(paragraph) or
+                    (paragraph.text and paragraph.text.strip())):
+                raise DocxInspectionError("DOCUMENT_GRAMMAR_UNSUPPORTED")
+            if paragraph_index:
+                pieces.append("\n")
+                cursor += 1
+            for run in paragraph:
+                if (run.tag != f"{{{_W}}}r" or run.attrib or not len(run) or
+                        (run.text and run.text.strip())):
+                    raise DocxInspectionError("DOCUMENT_GRAMMAR_UNSUPPORTED")
+                for text_node in run:
+                    if (text_node.tag != f"{{{_W}}}t" or list(text_node) or
+                            text_node.attrib not in ({}, {_XML_SPACE: "preserve"})):
+                        raise DocxInspectionError("DOCUMENT_GRAMMAR_UNSUPPORTED")
+                    value = text_node.text or ""
+                    if not text_node.attrib and value != value.strip(" \t\n\r"):
+                        raise DocxInspectionError("WHITESPACE_SEMANTICS_UNSUPPORTED")
+                    if "\n" in value or "\r" in value or any(ord(ch) < 32 and ch != "\t" for ch in value):
+                        raise DocxInspectionError("TEXT_CONTROL_UNSUPPORTED")
+                    if value:
+                        pieces.append(value)
+                        segments.append(TextSegment(cursor, cursor + len(value), node_index, 0, len(value)))
+                        cursor += len(value)
+                    node_index += 1
+                    if text_node.tail and text_node.tail.strip():
+                        raise DocxInspectionError("DOCUMENT_MIXED_CONTENT")
+                if run.tail and run.tail.strip():
+                    raise DocxInspectionError("DOCUMENT_MIXED_CONTENT")
+            if paragraph.tail and paragraph.tail.strip():
+                raise DocxInspectionError("DOCUMENT_MIXED_CONTENT")
+        if body.tail and body.tail.strip():
+            raise DocxInspectionError("DOCUMENT_MIXED_CONTENT")
+        return "".join(pieces), tuple(segments)
+    except DocxInspectionError:
+        raise
+    except InventoryError as exc:
+        raise DocxInspectionError(exc.code) from exc
+    except (OSError, ValueError, EOFError, zipfile.BadZipFile, KeyError,
+            zipfile.LargeZipFile) as exc:
+        raise DocxInspectionError("TEXT_PROJECTION_VERIFY_FAILED") from exc
+
+
 def inspect_docx(raw: bytes) -> DocxInspection:
     """Inventory every ZIP entry/OPC relation, then extract only strict minimal text.
 

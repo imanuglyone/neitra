@@ -310,7 +310,8 @@ export default function App() {
   const exportFile = async (lossAccepted = false) => {
     if (!active || active.status !== 'ready' || !active.result || unreviewed || !desktop) return
     if (active.result.v === 2) {
-      if (!active.result.document.export_allowed || active.result.document.coverage !== 'complete') return
+      if (!active.result.document.export_allowed || active.result.document.coverage !== 'complete' ||
+          active.result.document.block_codes.length > 0 || active.result.uninspected.length > 0) return
       if (!lossAccepted) { setPendingLossKey(active.key); return }
       if (pendingLossKey !== active.key) return
       setPendingLossKey(null)
@@ -416,6 +417,18 @@ export default function App() {
               {(active.status === 'ready' || active.status === 'exporting' || active.status === 'exported') && <>
                 <div className="summary-band"><span className="summary-icon"><Search size={19} /></span><div><small>{active.result?.v === 2 && !active.result.texts.length ? 'ПОИСК НЕ ВЫПОЛНЕН' : active.result?.v === 2 && active.result.document.coverage === 'incomplete' ? 'ПОИСК НЕПОЛНЫЙ' : 'ОБНАРУЖЕНО'}</small><strong>{active.result?.v === 2 && !active.result.texts.length ? '—' : `${findings.length} ${findings.length === 1 ? 'находка' : 'находок'}${active.result?.v === 2 && active.result.document.coverage === 'incomplete' ? ' в проверенном тексте' : ''}`}</strong></div><span className="summary-divider" /><div><small>НУЖНО РЕШЕНИЕ</small><strong>{unreviewed}</strong></div><span className="summary-tag">{active.result?.v === 2 ? active.result.document.export_allowed ? 'DOCX · ограниченный профиль' : 'DOCX · неполная проверка' : 'TXT · полный охват профиля'}</span></div>
                 {active.blockedReason && <div role="alert" className="inline-error"><AlertCircle size={17} />{active.blockedReason} Исходный файл не менялся.</div>}
+                {active.result?.v === 2 && active.result.uninspected.length > 0 && <section className="coverage-details" aria-label="Непроверенные поверхности">
+                  <strong>Непроверенные поверхности</strong>
+                  <ul>{active.result.uninspected.map(surface => {
+                    const node = active.result?.v === 2
+                      ? active.result.manifest.nodes.find(candidate => candidate.id === surface.surface_id)
+                      : undefined
+                    return <li key={`${surface.surface_id}:${surface.code}`}><code>{node?.structural_path ?? surface.surface_id}</code><span>{surface.code}</span></li>
+                  })}</ul>
+                </section>}
+                {active.result?.v === 2 && active.result.manifest.nodes.some(node =>
+                  node.kind === 'filename' && node.coverage === 'excluded_by_policy' && node.extractor === 'generic-output-name.v1'
+                ) && <div className="policy-notice"><Info size={16} /><span>Имя исходного файла не сканируется и не включается в TXT. Для результата создаётся случайное имя.</span></div>}
                 <div className="preview-heading"><div><strong>Предпросмотр</strong><span>{view === 'result' ? 'Повторно открытый сохранённый TXT, сверенный по SHA-256.' : view === 'after' ? 'План замен по принятым решениям. Это не открытый выходной файл.' : 'Подсветка помогает проверить находки и не заменяет проверку выходного файла.'}</span></div><div className="segmented" aria-label="Режим предпросмотра"><button className={view === 'before' ? 'selected' : ''} onClick={() => setView('before')}>До</button><button className={view === 'after' ? 'selected' : ''} onClick={() => setView('after')}>План замен</button>{active.status === 'exported' && active.verifiedPreview !== undefined && <button className={view === 'result' ? 'selected' : ''} onClick={() => setView('result')}>Результат</button>}</div></div>
                 <div className="paper-wrap"><div className="paper-label"><FileText size={14} /> {active.result?.v === 2 ? 'Извлечённый текст DOCX' : 'Текст документа'} <span>{view === 'result' ? 'Сохранённый файл' : view === 'after' ? 'План, выходной файл не открыт' : active.result?.v === 2 ? 'Представление, не оформление Word' : 'Оригинал'}</span></div>
                   {view === 'result' ? active.verifiedPreview !== undefined ? <div className="document-text">{active.verifiedPreview}</div> : <div className="preview-unavailable"><Info size={20} />Сохранённый файл не удалось повторно открыть.</div> : active.result?.v === 2 && !active.result.texts.length ? <div className="preview-unavailable"><Info size={20} />Текст DOCX пока не извлечён. Проверка внутренних частей не является поиском персональных данных.</div> : active.preview !== undefined ? <DocumentText text={active.preview} findings={findings} decisions={active.decisions} view={view} activeFindingId={activeFindingId} /> : <div className="preview-unavailable"><Info size={20} />{active.previewError ?? 'Загружаем предпросмотр…'}</div>}

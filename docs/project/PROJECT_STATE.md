@@ -1,6 +1,6 @@
 # PROJECT_STATE — «Нейтра»
 
-Версия состояния: **1.9**, 02.10.2026 (UTC). Координатор интегрирует результаты отдельных задач; этот снимок включает успешный Windows run #14 на c8ec62c, изолированный CSV spike и открытый fail-closed cleanup review.
+Версия состояния: **2.0**, 02.10.2026 (UTC). Координатор интегрирует результаты отдельных задач; этот снимок включает успешный Windows run #14 на c8ec62c, изолированный CSV spike, открытый fail-closed cleanup review и отдельный DOCX verification PR gate.
 
 ## Текущий этап
 
@@ -9,6 +9,8 @@
 Runs #10–#12 также прошли installed smoke на прежних snapshots. Run #13 (commit dfff0e1) завершился failure после успешной установки, запуска ярлыков и деинсталляции: CIM временно вернул пустой ExecutablePath завершающегося процесса. Исправление bounded wait из c8ec62c прошло обычный путь в run #14. Отдельное review выявило непроверенную аварийную ветку: finally продолжает uninstall после ошибки остановки tracked-процесса. Изолированная ветка с fail-closed поправкой и проверками готовится; успешный run #14 не покрывает fault injection.
 
 Пользовательский пилот не готов: не проверены обычный интерактивный wizard на чистой/offline Windows, GUI→sidecar сценарий через приложение и запуск на целевом i5-3330. TXT остаётся первым ограниченным профилем; DOCX — строгий экспериментальный профиль с экспортом в TXT и подтверждением потери форматирования. Остальные форматы не подключены к UI. Метрики детектирования на реальных документах и OCR отсутствуют.
+
+Для DOCX-среза поверх `85b2b59` подготовлена отдельная ветка `fix/docx-v2-verified-output-binding`: независимая проверка текста и карты сегментов, typed UI-манифест со списком непроверенных поверхностей, явно исключённое имя файла и Rust-привязка экспорта к анализу того же сеанса. Локально прошли 43 Python-теста и `npm run build`; Rust toolchain здесь отсутствует, поэтому Windows PR gate обязателен. Renderer-подтверждение потери пока не защищено нативным host token; `read_preview` также сохраняет известный path/open TOCTOU риск.
 
 ## Подтверждённые требования
 
@@ -35,14 +37,15 @@ Runs #10–#12 также прошли installed smoke на прежних snaps
 
 ## Репозиторий
 
-Исходный код проекта находится в приватном репозитории imanuglyone/neitra, ветка main. Имя продукта «Нейтра» выбрано владельцем. Последний проверенный кодовый snapshot — c8ec62c; run #14 подтвердил его успешный installed-package path. Ветка fix/installer-smoke-cim-fail-closed готовится отдельно для аварийных веток cleanup. CSV parser/verifier находится на отдельной ветке spike/csv-canonical-v1 (e31d498), тесты ещё не запускались; это не app support.
+Исходный код проекта находится в приватном репозитории imanuglyone/neitra, ветка main. Имя продукта «Нейтра» выбрано владельцем. Последний установленный пакетный snapshot — c8ec62c; run #14 подтвердил его normal installed-package path. Ветка fix/installer-smoke-cim-fail-closed отдельно проверяет аварийные ветки cleanup. CSV parser/verifier находится на отдельной ветке spike/csv-canonical-v1; это не app support. Новая ветка fix/docx-v2-verified-output-binding ждёт Windows CI и не меняет main.
 
 ## Ближайшие действия
 
-1. Завершить review/CI изолированной ветки fix/installer-smoke-cim-fail-closed: остановка процесса должна быть доказана, прежде чем запускать uninstall или удалять каталог; покрыть ошибку CIM и неизвестную CreationDate fault tests.
-2. Провести Windows CI для CSV spike e31d498 и независимое code review. До этого parser не интегрировать; затем отдельно решить контракт v3, dialect и spreadsheet-risk policy.
-3. Подготовить ручную приёмку на чистой Windows 10/11 x64 и целевом i5-3330: обычный мастер без admin, WebView2/offline, GUI→sidecar, TXT и строгий DOCX сценарии, исходники/результаты, время/RAM и uninstall. Записать факты в WINDOWS_SMOKE.md.
-4. Принять brief по следующему формату и только затем назначить вертикальный срез; разрешённый реальный корпус и разметка нужны до утверждений о precision/recall.
+1. Пройти Windows Rust tests/build и NSIS smoke для `fix/docx-v2-verified-output-binding`; не сливать без успешного gate.
+2. Завершить review/CI изолированной ветки fix/installer-smoke-cim-fail-closed: остановка процесса должна быть доказана, прежде чем запускать uninstall или удалять каталог; покрыть ошибку CIM и неизвестную CreationDate fault tests.
+3. Провести независимое review и Windows CI для CSV spike; до этого parser не интегрировать, затем отдельно решить контракт v3, dialect и spreadsheet-risk policy.
+4. Подготовить ручную приёмку на чистой Windows 10/11 x64 и целевом i5-3330: обычный мастер без admin, WebView2/offline, GUI→sidecar, TXT и строгий DOCX сценарии, исходники/результаты, время/RAM и uninstall. Записать факты в WINDOWS_SMOKE.md.
+5. До выпуска добавить host-side одноразовое подтверждение DOCX loss policy и закрыть `read_preview` path/open TOCTOU; разрешённый реальный корпус и разметка нужны до утверждений о precision/recall.
 
 ## Блокировки и границы решения
 

@@ -13,7 +13,11 @@ import zlib
 from unittest.mock import patch
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from neitra_engine.docx_minimal import _zip_layout_block
+from neitra_engine.docx_minimal import (
+    _zip_layout_block,
+    inspect_docx,
+    verify_minimal_text_projection,
+)
 from neitra_engine.v2 import handle_v2
 
 TYPES = b'''<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
@@ -225,6 +229,46 @@ class V2ContractTests(unittest.TestCase):
         self.assertEqual(Path(result["path"]).read_text(encoding="utf-8"), "[СКРЫТО]")
         self.assertEqual(self.source.read_bytes(), original)
         self.assertEqual(len(list(self.target.iterdir())), 1)
+
+    def test_independent_projection_rebuilds_paragraph_and_split_run_ranges(self) -> None:
+        body = b'''<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+        <w:p><w:r><w:t>left</w:t></w:r><w:r><w:t>right</w:t></w:r></w:p>
+        <w:p><w:r><w:t>tail</w:t></w:r></w:p>
+        </w:body></w:document>'''
+        raw = package([
+            ("[Content_Types].xml", TYPES), ("_rels/.rels", RELS),
+            ("word/document.xml", body),
+        ])
+
+        inspection = inspect_docx(raw)
+        projected, segments = verify_minimal_text_projection(raw)
+
+        self.assertEqual(projected, "leftright\ntail")
+        self.assertEqual(projected, inspection.text)
+        self.assertEqual(segments, inspection.segments)
+
+    def test_export_rejects_transform_that_preserves_part_of_a_redacted_value(self) -> None:
+        self.source.write_bytes(minimal_package())
+        analysis = self.analyze()
+        decision = [{"id": analysis["findings"][0]["id"], "action": "redact"}]
+
+        with patch("neitra_engine.v2._replace", return_value="[СКРЫТО]@example.invalid"):
+            output = self.export(analysis, decisions=decision)
+
+        self.assertEqual(output["error"]["code"], "VERIFY_FAILED")
+        self.assertEqual(list(self.target.iterdir()), [])
+
+    def test_export_rejects_independent_source_range_mapping_mismatch(self) -> None:
+        self.source.write_bytes(minimal_package())
+        analysis = self.analyze()
+        decision = [{"id": analysis["findings"][0]["id"], "action": "redact"}]
+
+        with patch("neitra_engine.v2.verify_minimal_text_projection",
+                   return_value=(analysis["texts"][0]["text"], ())):
+            output = self.export(analysis, decisions=decision)
+
+        self.assertEqual(output["error"]["code"], "VERIFY_FAILED")
+        self.assertEqual(list(self.target.iterdir()), [])
 
     def test_minimal_docx_requires_every_decision_and_blocks_residual_duplicate(self) -> None:
         self.source.write_bytes(package([
