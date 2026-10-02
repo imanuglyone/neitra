@@ -535,7 +535,7 @@ def verify_csv_bytes(source_raw: bytes, plan: CsvPlan, staged_bytes: bytes) -> C
     )
 
 
-remove-output-text-helperdef export_csv_file(
+def export_csv_file(
     source_raw: bytes,
     expected_sha256: str,
     edits: list[CsvEdit],

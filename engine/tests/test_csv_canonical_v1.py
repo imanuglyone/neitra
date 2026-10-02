@@ -232,6 +232,30 @@ class CanonicalCsvSpikeTests(unittest.TestCase):
             self.assertFalse(temporary.exists())
             self.assertFalse(published.exists())
 
+    def test_persistent_published_unlink_failure_is_fail_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            temporary = Path(directory) / ".staging.tmp"
+            published = Path(directory) / "neitra-output.csv"
+            temporary.write_bytes(b"unverified staging")
+            published.write_bytes(b"unverified published")
+            calls = []
+
+            def refuse_published_unlink(path):
+                calls.append(path)
+                if path == published:
+                    raise PermissionError("injected persistent unlink refusal")
+                path.unlink(missing_ok=True)
+
+            with self.assertRaises(CsvCleanupError) as error:
+                cleanup_paths(temporary, published, unlink=refuse_published_unlink)
+            self.assertEqual(error.exception.code, "OUTPUT_CLEANUP_FAILED")
+            self.assertEqual(error.exception.unresolved_count, 1)
+            self.assertEqual(len(error.exception.error_numbers), 2)
+            self.assertEqual(calls, [temporary, published, published])
+            self.assertFalse(temporary.exists())
+            # OS refusal means deletion cannot be guaranteed; export still fails.
+            self.assertTrue(published.exists())
+
     def test_temp_and_published_files_are_reopened_before_success(self):
         raw = b"kind,value\r\ncontact,secret@example.test\r\n"
         selected = "secret@example.test"
