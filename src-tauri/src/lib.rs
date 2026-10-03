@@ -16,14 +16,25 @@ use tauri_plugin_dialog::{DialogExt, FilePath, MessageDialogButtons, MessageDial
 use tauri_plugin_shell::{process::CommandEvent, ShellExt};
 use tokio::{sync::Mutex as AsyncMutex, time::Instant};
 
+mod structured_bridge;
+use structured_bridge::{
+    decision_counts, decisions_match as structured_decisions_match, loss_for_profile,
+    profile_for_path as structured_profile_for_path,
+    snapshot_request as structured_snapshot_request,
+    validate_analyze_response as valid_structured_analyze_response,
+    valid_output_name as valid_structured_output_name, AnalyzedStructured,
+    MAX_FINDINGS as MAX_STRUCTURED_FINDINGS, MAX_SOURCE_BYTES as MAX_STRUCTURED_SOURCE_BYTES,
+};
+
 const MAX_REQUEST_FRAME: usize = 16 * 1024 * 1024;
 const MAX_RESPONSE_FRAME: usize = 8 * 1024 * 1024;
 const MAX_DOCX_SOURCE_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_PREVIEW: u64 = 1024 * 1024;
 const MAX_VERIFIED_OUTPUT: u64 = 12 * 1024 * 1024;
+const MAX_STRUCTURED_OUTPUT_PREVIEW: u64 = 8 * 1024 * 1024;
 const ENGINE_TIMEOUT: Duration = Duration::from_secs(60);
 const DOCX_INVENTORY_PROFILE: &str = "docx.inventory-only.v1";
-const DOCX_OUTPUT_PROFILE: &str = "docx.simple-main-text-to-txt.v1";
+const DOCX_OUTPUT_PROFILE: &str = "docx.word-text-to-txt.v2";
 const DOCX_LOSS_POLICY: &str = "docx-to-plain-text.v1";
 // Rust grants the loss policy only after a native, one-use confirmation.
 // The engine independently rejects every uninspected ZIP part or unverified output.
@@ -35,6 +46,7 @@ struct ExpectedPart {
     kind: String,
     coverage: String,
     extractor: String,
+    detected_type: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -59,6 +71,7 @@ struct BridgeState {
     selected_output_dir: Mutex<Option<PathBuf>>,
     verified_outputs: Mutex<HashMap<PathBuf, String>>,
     analyzed_docx: Mutex<HashMap<PathBuf, AnalyzedDocx>>,
+    analyzed_structured: Mutex<HashMap<PathBuf, AnalyzedStructured>>,
     docx_loss_consents: Mutex<HashMap<PathBuf, DocxLossConsent>>,
     engine_queue: AsyncMutex<()>,
 }
@@ -82,8 +95,11 @@ fn canonical_file(path: &Path) -> Result<PathBuf, &'static str> {
     if !real.is_file() {
         return Err("Выберите обычный файл.");
     }
-    if !has_extension(&real, "txt") && !has_extension(&real, "docx") {
-        return Err("Сейчас поддерживаются только TXT UTF-8 и DOCX.");
+    if !["txt", "docx", "xml", "csv", "json"]
+        .iter()
+        .any(|extension| has_extension(&real, extension))
+    {
+        return Err("Поддерживаются TXT UTF-8, DOCX, XML, CSV и JSON.");
     }
     Ok(real)
 }
@@ -134,6 +150,25 @@ fn read_docx_snapshot(path: &Path) -> Result<Vec<u8>, &'static str> {
         .read_to_end(&mut bytes)
         .map_err(|_| "READ_FAILED")?;
     if bytes.len() as u64 > MAX_DOCX_SOURCE_BYTES {
+        return Err("RESOURCE_LIMIT");
+    }
+    Ok(bytes)
+}
+
+fn read_structured_snapshot(path: &Path) -> Result<Vec<u8>, &'static str> {
+    let file = File::open(path).map_err(|_| "READ_FAILED")?;
+    let metadata = file.metadata().map_err(|_| "READ_FAILED")?;
+    if !metadata.is_file() {
+        return Err("UNSUPPORTED_PROFILE");
+    }
+    if metadata.len() > MAX_STRUCTURED_SOURCE_BYTES {
+        return Err("RESOURCE_LIMIT");
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_STRUCTURED_SOURCE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "READ_FAILED")?;
+    if bytes.len() as u64 > MAX_STRUCTURED_SOURCE_BYTES {
         return Err("RESOURCE_LIMIT");
     }
     Ok(bytes)
@@ -197,7 +232,7 @@ async fn select_files(
     let (sender, receiver) = tokio::sync::oneshot::channel();
     app.dialog()
         .file()
-        .add_filter("TXT UTF-8 и DOCX", &["txt", "docx"])
+        .add_filter("TXT UTF-8, DOCX, XML, CSV и JSON", &["txt", "docx", "xml", "csv", "json"])
         .pick_files(move |paths| {
             let _ = sender.send(paths);
         });
@@ -324,7 +359,7 @@ async fn confirm_docx_loss(
 
     let (sender, receiver) = tokio::sync::oneshot::channel();
     app.dialog()
-        .message("Этот профиль сохраняет только текст DOCX в TXT. Оформление, стили и редактирование как документ Word теряются. Исходный DOCX останется без изменений. Продолжить экспорт?")
+        .message("Этот профиль сохраняет текст DOCX в TXT. Оформление, изображения, стили и свойства документа будут исключены. Исходный DOCX останется без изменений. Продолжить экспорт?")
         .kind(MessageDialogKind::Warning)
         .title("Подтверждение потери оформления")
         .buttons(MessageDialogButtons::OkCancelCustom(
@@ -395,7 +430,7 @@ async fn confirm_docx_loss(
 async fn read_preview(path: String, state: State<'_, BridgeState>) -> Result<Preview, String> {
     let real = selected_path(&path, &state).map_err(str::to_owned)?;
     if !has_extension(&real, "txt") {
-        return Err("Предпросмотр DOCX предоставляется результатом анализа.".to_owned());
+        return Err("Предпросмотр этого формата доступен после анализа.".to_owned());
     }
     // Bound the read even when the file changes between metadata checks and opening.
     let file = File::open(&real).map_err(|_| "Файл недоступен.".to_owned())?;
@@ -415,29 +450,42 @@ async fn read_preview(path: String, state: State<'_, BridgeState>) -> Result<Pre
     Ok(Preview { text, sha256: digest })
 }
 
+fn registered_output_digest(path: &Path, state: &BridgeState) -> Result<String, &'static str> {
+    state
+        .verified_outputs
+        .lock()
+        .map_err(|_| "OUTPUT_STATE_UNAVAILABLE")?
+        .get(path)
+        .cloned()
+        .ok_or("OUTPUT_NOT_REGISTERED")
+}
+
 #[tauri::command]
 async fn read_verified_output(
     path: String,
     state: State<'_, BridgeState>,
 ) -> Result<Preview, String> {
-    let real = canonical_txt(Path::new(&path))
+    let real = canonical_file(Path::new(&path))
         .map_err(|_| "Результат недоступен или изменён.".to_owned())?;
-    let expected = state
-        .verified_outputs
-        .lock()
-        .map_err(|_| "Список результатов недоступен.".to_owned())?
-        .get(&real)
-        .cloned()
-        .ok_or_else(|| "Результат не был подтверждён в этом сеансе.".to_owned())?;
+    let expected = registered_output_digest(&real, &state)
+        .map_err(|_| "Результат не был подтверждён в этом сеансе.".to_owned())?;
     // The digest is checked against the bytes from the opened handle; a path
     // substitution after canonicalization cannot disclose different content.
     let file = File::open(&real).map_err(|_| "Результат недоступен или изменён.".to_owned())?;
+    let preview_limit = if ["xml", "csv", "json"]
+        .iter()
+        .any(|extension| has_extension(&real, extension))
+    {
+        MAX_STRUCTURED_OUTPUT_PREVIEW
+    } else {
+        MAX_PREVIEW
+    };
     let mut bytes = Vec::new();
-    file.take(MAX_PREVIEW + 1)
+    file.take(preview_limit + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| "Результат недоступен или изменён.".to_owned())?;
-    if bytes.len() as u64 > MAX_PREVIEW {
-        return Err("Результат превышает предел просмотра 1 МиБ.".to_owned());
+    if bytes.len() as u64 > preview_limit {
+        return Err("Результат превышает предел просмотра.".to_owned());
     }
     let digest = format!("{:x}", Sha256::digest(&bytes));
     if digest != expected {
@@ -519,6 +567,168 @@ fn invalidate_docx_analysis(path: &Path, state: &BridgeState) -> Result<(), &'st
     Ok(())
 }
 
+fn invalidate_structured_analysis(path: &Path, state: &BridgeState) -> Result<(), &'static str> {
+    state
+        .analyzed_structured
+        .lock()
+        .map_err(|_| "ANALYSIS_STATE_UNAVAILABLE")?
+        .remove(path);
+    Ok(())
+}
+
+fn remember_structured_analysis(
+    request: &Value,
+    response: &Value,
+    source_sha256: &str,
+    source_size: usize,
+    profile: &str,
+    state: &BridgeState,
+) -> Result<(), Value> {
+    let error = |code, message| safe_error_version(3, code, message);
+    let path = request
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| error("ENGINE_PROTOCOL", "Некорректный путь анализа."))?;
+    let real = Path::new(path)
+        .canonicalize()
+        .map_err(|_| error("FILE_NOT_SELECTED", "Выберите файл через диалог приложения."))?;
+    let analysis = valid_structured_analyze_response(response, source_sha256, source_size, profile)
+        .ok_or_else(|| error("ENGINE_PROTOCOL", "Ответ анализа нельзя закрепить за сеансом."))?;
+    let mut analyses = state
+        .analyzed_structured
+        .lock()
+        .map_err(|_| error("ANALYSIS_STATE_UNAVAILABLE", "Состояние анализа недоступно."))?;
+    if analyses.len() >= 128 && !analyses.contains_key(&real) {
+        analyses.clear();
+    }
+    analyses.insert(real, analysis);
+    Ok(())
+}
+
+fn authorize_structured_export(
+    response: &Value,
+    request: &Value,
+    state: &BridgeState,
+) -> Result<(), Value> {
+    let error = |code, message| safe_error_version(3, code, message);
+    let output = response
+        .get("output")
+        .and_then(Value::as_object)
+        .ok_or_else(|| error("ENGINE_PROTOCOL", "Некорректный ответ ядра."))?;
+    if !exact_keys(output, &[
+        "path", "sha256", "profile", "verified", "reopened", "source_sha256",
+        "manifest_digest", "redacted", "kept", "residual_findings", "declared_losses",
+    ]) {
+        return Err(error("ENGINE_PROTOCOL", "Некорректный ответ ядра."));
+    }
+    let source_path = request
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| error("ENGINE_PROTOCOL", "Некорректный путь исходного файла."))?;
+    let source_real = Path::new(source_path)
+        .canonicalize()
+        .map_err(|_| error("ANALYSIS_REQUIRED", "Сначала повторно проверьте выбранный файл."))?;
+    let analysis = state
+        .analyzed_structured
+        .lock()
+        .map_err(|_| error("ANALYSIS_REQUIRED", "Состояние анализа недоступно."))?
+        .get(&source_real)
+        .cloned()
+        .ok_or_else(|| error("ANALYSIS_REQUIRED", "Экспорт не связан с анализом этого файла."))?;
+    let source_sha256 = request.get("source_sha256").and_then(Value::as_str);
+    let manifest_digest = request.get("manifest_digest").and_then(Value::as_str);
+    let profile = request.get("profile").and_then(Value::as_str);
+    if source_sha256 != Some(analysis.source_sha256.as_str())
+        || manifest_digest != Some(analysis.manifest_digest.as_str())
+        || profile != Some(analysis.profile.as_str())
+        || !structured_decisions_match(&analysis, request.get("decisions"))
+    {
+        return Err(error("ANALYSIS_REQUIRED", "Анализ изменился. Проверьте файл заново."));
+    }
+    let (expected_redacted, expected_kept) = request
+        .get("decisions")
+        .and_then(decision_counts)
+        .ok_or_else(|| error("INVALID_DECISIONS", "Некорректный список решений."))?;
+    let expected_loss = loss_for_profile(&analysis.profile)
+        .ok_or_else(|| error("UNSUPPORTED_PROFILE", "Профиль результата не поддерживается."))?;
+    if output.get("profile").and_then(Value::as_str) != Some(analysis.profile.as_str())
+        || output.get("verified") != Some(&Value::Bool(true))
+        || output.get("reopened") != Some(&Value::Bool(true))
+        || output.get("source_sha256").and_then(Value::as_str) != Some(analysis.source_sha256.as_str())
+        || output.get("manifest_digest").and_then(Value::as_str) != Some(analysis.manifest_digest.as_str())
+        || output.get("redacted").and_then(Value::as_u64) != Some(expected_redacted)
+        || output.get("kept").and_then(Value::as_u64) != Some(expected_kept)
+        || output.get("residual_findings").and_then(Value::as_u64) != Some(expected_kept)
+        || expected_kept > MAX_STRUCTURED_FINDINGS as u64
+        || !string_array_equals(output.get("declared_losses"), &[expected_loss])
+    {
+        return Err(error("ENGINE_PROTOCOL", "Результат не прошёл проверку."));
+    }
+    let path = output
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| error("ENGINE_PROTOCOL", "Некорректный путь результата."))?;
+    let digest = output
+        .get("sha256")
+        .and_then(Value::as_str)
+        .filter(|hash| is_hex_sha256(hash))
+        .ok_or_else(|| error("ENGINE_PROTOCOL", "Некорректный хеш результата."))?;
+    let real = canonical_file(Path::new(path))
+        .map_err(|_| error("OUTPUT_UNAVAILABLE", "Результат недоступен."))?;
+    let expected_extension = match analysis.profile.as_str() {
+        "xml.infoset.v1" => "xml",
+        "csv.cells.v1" => "csv",
+        "json.tree.v1" => "json",
+        _ => return Err(error("UNSUPPORTED_PROFILE", "Профиль результата не поддерживается.")),
+    };
+    if real == source_real
+        || !has_extension(&real, expected_extension)
+        || structured_profile_for_path(&real) != Some(analysis.profile.as_str())
+        || !real.file_name().and_then(|name| name.to_str())
+            .is_some_and(|name| valid_structured_output_name(name, expected_extension))
+    {
+        return Err(error("ENGINE_PROTOCOL", "Имя или формат результата не прошёл проверку."));
+    }
+    let directory = request
+        .get("output_dir")
+        .and_then(Value::as_str)
+        .map(Path::new)
+        .ok_or_else(|| error("ENGINE_PROTOCOL", "Некорректная папка результата."))?;
+    if real.parent() != Some(directory) {
+        return Err(error("ENGINE_PROTOCOL", "Результат находится вне выбранной папки."));
+    }
+    // Keep the native folder selection stable until the reopened bytes have
+    // been hashed and the one-session read grant has been installed.
+    let selected = state
+        .selected_output_dir
+        .lock()
+        .map_err(|_| error("OUTPUT_DIR_CHANGED", "Папка результата недоступна."))?;
+    if selected.as_deref() != Some(directory) {
+        return Err(error("OUTPUT_DIR_CHANGED", "Папка сохранения изменилась во время экспорта."));
+    }
+    let canonical_directory = directory
+        .canonicalize()
+        .map_err(|_| error("OUTPUT_DIR_CHANGED", "Папка сохранения изменилась во время экспорта."))?;
+    if canonical_directory.as_path() != directory || !canonical_directory.is_dir() {
+        return Err(error("OUTPUT_DIR_CHANGED", "Папка сохранения изменилась во время экспорта."));
+    }
+    let expected_digest = digest.to_ascii_lowercase();
+    let actual_digest = verify_output_bytes(&real)
+        .map_err(|code| error(code, "Не удалось повторно открыть и проверить результат."))?;
+    if actual_digest != expected_digest {
+        return Err(error("OUTPUT_HASH_MISMATCH", "Хеш сохранённого результата не совпал."));
+    }
+    let mut outputs = state
+        .verified_outputs
+        .lock()
+        .map_err(|_| error("ENGINE_PROTOCOL", "Список результатов недоступен."))?;
+    if outputs.len() >= 128 {
+        outputs.clear();
+    }
+    outputs.insert(real, expected_digest);
+    Ok(())
+}
+
 fn authorize_export(response: &Value, request: &Value, state: &BridgeState) -> Result<(), Value> {
     let version = request.get("v").and_then(Value::as_u64).unwrap_or(1);
     let error = |code, message| safe_error_version(version, code, message);
@@ -552,6 +762,10 @@ fn authorize_export(response: &Value, request: &Value, state: &BridgeState) -> R
         if !decision_ids_match(&analysis, request.get("decisions")) {
             return Err(error("INVALID_DECISIONS", "Решения не совпадают с находками анализа."));
         }
+        let (expected_redacted, expected_kept) = request
+            .get("decisions")
+            .and_then(decision_counts)
+            .ok_or_else(|| error("INVALID_DECISIONS", "Некорректный список решений."))?;
         if !exact_keys(output, &["path", "sha256", "profile", "check", "redacted", "kept"])
             || output.get("profile").and_then(Value::as_str) != Some(DOCX_OUTPUT_PROFILE)
             || output.get("profile") != request.get("output_profile")
@@ -570,13 +784,13 @@ fn authorize_export(response: &Value, request: &Value, state: &BridgeState) -> R
             || check.get("output_profile") != request.get("output_profile")
             || !check.get("verifier").and_then(Value::as_str).is_some_and(|value| !value.is_empty())
             || !check.get("part_checks").and_then(Value::as_array).is_some_and(|value| !value.is_empty())
-            || !check.get("residual_findings").is_some_and(Value::is_u64)
+            || check.get("residual_findings").and_then(Value::as_u64) != Some(expected_kept)
             || !check.get("declared_losses").and_then(Value::as_array).is_some_and(|losses| {
                 losses.len() == 1 && losses[0].as_str() == Some(DOCX_LOSS_POLICY)
             })
             || check.get("failure_codes").and_then(Value::as_array).is_none_or(|codes| !codes.is_empty())
-            || !output.get("redacted").is_some_and(Value::is_u64)
-            || !output.get("kept").is_some_and(Value::is_u64)
+            || output.get("redacted").and_then(Value::as_u64) != Some(expected_redacted)
+            || output.get("kept").and_then(Value::as_u64) != Some(expected_kept)
             || !v2_part_checks_match(&analysis, check.get("part_checks"))
         {
             return Err(error("ENGINE_PROTOCOL", "Результат не прошёл проверку."));
@@ -639,17 +853,122 @@ fn nonempty_string<'a>(object: &'a Map<String, Value>, key: &str) -> Option<&'a 
     object.get(key).and_then(Value::as_str).filter(|value| !value.is_empty())
 }
 
+fn numbered_docx_part_path(path: &str, prefix: &str, suffix: &str) -> bool {
+    path.strip_prefix(prefix)
+        .and_then(|value| value.strip_suffix(suffix))
+        .is_some_and(|digits| {
+            !digits.is_empty()
+                && digits.bytes().all(|byte| byte.is_ascii_digit())
+                && digits.parse::<usize>().is_ok()
+        })
+}
+
+fn safe_docx_structural_path(path: &str) -> bool {
+    path.starts_with('/')
+        && !path.contains('\\')
+        && !path.chars().any(|character| character.is_control())
+        && path.split('/').skip(1).all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+}
+
+fn is_docx_text_part_path(path: &str, detected_type: &str) -> bool {
+    if !safe_docx_structural_path(path) {
+        return false;
+    }
+    match detected_type {
+        "docx.body" => path == "/word/document.xml",
+        "docx.header" => numbered_docx_part_path(path, "/word/header", ".xml"),
+        "docx.footer" => numbered_docx_part_path(path, "/word/footer", ".xml"),
+        "docx.notes" => matches!(path, "/word/footnotes.xml" | "/word/endnotes.xml"),
+        "docx.comments" => path == "/word/comments.xml",
+        _ => false,
+    }
+}
+
+fn is_docx_declared_exclusion(detected_type: &str) -> bool {
+    matches!(
+        detected_type,
+        "docx.properties"
+            | "docx.ancillary_xml"
+            | "docx.media_opaque"
+            | "docx.relationships"
+            | "docx.content_types"
+    )
+}
+
+fn is_docx_declared_exclusion_path(path: &str, detected_type: &str) -> bool {
+    if !safe_docx_structural_path(path) {
+        return false;
+    }
+    match detected_type {
+        "docx.properties" => matches!(
+            path,
+            "/docProps/core.xml" | "/docProps/app.xml" | "/docProps/custom.xml"
+        ),
+        "docx.ancillary_xml" => matches!(
+            path,
+            "/word/commentsExtended.xml"
+                | "/word/commentsIds.xml"
+                | "/word/commentsExtensible.xml"
+                | "/word/styles.xml"
+                | "/word/stylesWithEffects.xml"
+                | "/word/settings.xml"
+                | "/word/webSettings.xml"
+                | "/word/fontTable.xml"
+                | "/word/numbering.xml"
+        ) || (path.starts_with("/word/theme/")
+            && path.ends_with(".xml")
+            && !path["/word/theme/".len()..].contains('/')),
+        "docx.media_opaque" => {
+            (path.starts_with("/word/media/") && path.len() > "/word/media/".len())
+                || (path.starts_with("/docProps/thumbnail.")
+                    && path.len() > "/docProps/thumbnail.".len())
+        }
+        "docx.relationships" => path == "/_rels/.rels"
+            || (path.starts_with('/')
+                && path.contains("/_rels/")
+                && path.ends_with(".rels")),
+        "docx.content_types" => path == "/[Content_Types].xml",
+        _ => false,
+    }
+}
+
+fn docx_relationship_source_path(path: &str) -> Option<&str> {
+    let Some((source, suffix)) = path.rsplit_once("#relationship[") else { return None };
+    let valid_index = suffix.strip_suffix(']').is_some_and(|digits| {
+        !digits.is_empty()
+            && digits.bytes().all(|byte| byte.is_ascii_digit())
+            && digits.parse::<usize>().is_ok()
+    });
+    if valid_index
+        && safe_docx_structural_path(source)
+        && (source == "/_rels/.rels"
+            || (source.starts_with("/word/") && source.ends_with(".xml")))
+    {
+        Some(source)
+    } else {
+        None
+    }
+}
+
+fn is_docx_relationship_path(path: &str) -> bool {
+    docx_relationship_source_path(path).is_some()
+}
+
 fn is_docx_text_node_path(path: &str, structural_paths: &HashMap<String, (String, Option<String>)>) -> bool {
     let Some((part_path, index_suffix)) = path.rsplit_once(":#w:t[") else { return false };
     let Some(index) = index_suffix.strip_suffix(']') else { return false };
     if index.is_empty() || !index.bytes().all(|byte| byte.is_ascii_digit())
         || index.parse::<usize>().is_err()
-        || part_path != "/word/document.xml"
     {
         return false;
     }
     structural_paths.get(part_path)
-        .is_some_and(|(kind, detected_type)| kind == "zip_entry" && detected_type.as_deref() == Some("docx.body"))
+        .is_some_and(|(kind, detected_type)| {
+            kind == "zip_entry"
+                && detected_type
+                    .as_deref()
+                    .is_some_and(|role| is_docx_text_part_path(part_path, role))
+        })
 }
 
 fn canonical_manifest_digest(manifest: &Value) -> Option<String> {
@@ -687,6 +1006,7 @@ fn analyzed_docx_from_response(response: &Value) -> Option<AnalyzedDocx> {
             kind: node.get("kind")?.as_str()?.to_owned(),
             coverage: node.get("coverage")?.as_str()?.to_owned(),
             extractor: node.get("extractor")?.as_str()?.to_owned(),
+            detected_type: node.get("detected_type")?.as_str().map(str::to_owned),
         };
         if parts.insert(id.to_owned(), part).is_some() { return None; }
     }
@@ -739,15 +1059,29 @@ fn v2_part_checks_match(analysis: &AnalyzedDocx, value: Option<&Value>) -> bool 
                 && part.extractor == "generic-output-name.v1"
             {
                 ("removed_by_declared_policy", &[], &["generic-output-name.v1"])
-            } else if part.kind == "zip_entry" && part.structural_path == "/word/document.xml"
+            } else if part.kind == "zip_entry"
                 && part.coverage == "inspected"
+                && part.detected_type.as_deref().is_some_and(|role| {
+                    is_docx_text_part_path(&part.structural_path, role)
+                })
             {
                 ("replaced_verified", &["out-txt"], &[
                     "source-text-projection.v1",
                     "independent-text-transform.v1",
                     "reopened-output-equality.v1",
                 ])
-            } else if part.coverage == "inspected" {
+            } else if part.kind == "zip_entry"
+                && part.detected_type.as_deref().is_some_and(|role| {
+                    is_docx_declared_exclusion(role)
+                        && is_docx_declared_exclusion_path(&part.structural_path, role)
+                })
+                && matches!(part.coverage.as_str(), "inspected" | "excluded_by_policy")
+            {
+                ("removed_by_declared_policy", &[], &[DOCX_LOSS_POLICY])
+            } else if part.kind == "relationship"
+                && part.coverage == "inspected"
+                && is_docx_relationship_path(&part.structural_path)
+            {
                 ("removed_by_declared_policy", &[], &[DOCX_LOSS_POLICY])
             } else {
                 return false;
@@ -808,8 +1142,12 @@ fn valid_v2_analyze_response(fields: &Map<String, Value>) -> bool {
 
     let mut node_ids = HashSet::new();
     let mut node_parents: HashMap<String, Option<String>> = HashMap::new();
+    let mut node_paths_by_id: HashMap<String, String> = HashMap::new();
+    let mut node_ids_by_path: HashMap<String, String> = HashMap::new();
     let mut structural_paths: HashMap<String, (String, Option<String>)> = HashMap::new();
     let mut link_targets = Vec::new();
+    let mut export_text_surface_ids = HashSet::new();
+    let mut export_body_count = 0usize;
     for value in nodes {
         let Some(node) = value.as_object() else { return false };
         if !exact_keys(node, &["id", "parent_id", "structural_path", "ordinal", "kind", "declared_type", "detected_type", "size", "sha256", "visibility", "coverage", "extractor", "block_code", "links"])
@@ -828,7 +1166,68 @@ fn valid_v2_analyze_response(fields: &Map<String, Value>) -> bool {
         let Some(extractor) = nonempty_string(node, "extractor") else { return false };
         let detected_type = node.get("detected_type").and_then(Value::as_str).map(str::to_owned);
         if !node_ids.insert(id.to_owned()) { return false; }
+        node_paths_by_id.insert(id.to_owned(), path.to_owned());
+        node_ids_by_path.insert(path.to_owned(), id.to_owned());
         if structural_paths.insert(path.to_owned(), (kind.to_owned(), detected_type)).is_some() { return false; }
+        let detected_type = node.get("detected_type").and_then(Value::as_str);
+        if kind == "zip_entry" {
+            if let Some(role) = detected_type {
+                if is_docx_text_part_path(path, role) {
+                    if export_allowed {
+                        if coverage != "inspected"
+                            || node.get("visibility").and_then(Value::as_str) != Some("visible")
+                            || !node.get("block_code").is_some_and(Value::is_null)
+                            || extractor != "docx.inventory-gate.v1"
+                            || !export_text_surface_ids.insert(id.to_owned())
+                        {
+                            return false;
+                        }
+                        if role == "docx.body" {
+                            export_body_count += 1;
+                        }
+                    }
+                } else if is_docx_declared_exclusion(role) {
+                    if !is_docx_declared_exclusion_path(path, role) {
+                        return false;
+                    }
+                    if export_allowed
+                        && (!matches!(coverage, "inspected" | "excluded_by_policy")
+                            || node.get("visibility").and_then(Value::as_str) != Some("metadata")
+                            || !node.get("block_code").is_some_and(Value::is_null)
+                            || extractor != "docx.inventory-gate.v1")
+                    {
+                        return false;
+                    }
+                } else if coverage == "excluded_by_policy" || export_allowed {
+                    // No unrecognized ZIP role may be silently removed from a
+                    // complete text export.
+                    return false;
+                }
+            } else if coverage == "excluded_by_policy" || export_allowed {
+                return false;
+            }
+        } else if coverage == "excluded_by_policy" && kind != "filename" {
+            return false;
+        }
+        if export_allowed && kind == "relationship" {
+            if docx_relationship_source_path(path).is_none()
+                || coverage != "inspected"
+                || !node.get("block_code").is_some_and(Value::is_null)
+                || !node.get("visibility").and_then(Value::as_str).is_some_and(|v| v == "metadata")
+                || extractor != "docx.inventory-gate.v1"
+                || !detected_type.is_some_and(|value| !value.is_empty())
+            {
+                return false;
+            }
+        }
+        if export_allowed
+            && id != root_id
+            && kind != "filename"
+            && kind != "zip_entry"
+            && kind != "relationship"
+        {
+            return false;
+        }
         if id == root_id {
             if path != "/" || !node.get("parent_id").is_some_and(Value::is_null)
                 || kind != "container" || coverage != "inspected"
@@ -847,7 +1246,7 @@ fn valid_v2_analyze_response(fields: &Map<String, Value>) -> bool {
                 {
                     return false;
                 }
-            } else if coverage == "excluded_by_policy" {
+            } else if coverage == "excluded_by_policy" && kind != "zip_entry" {
                 return false;
             }
             node_parents.insert(id.to_owned(), Some(parent.to_owned()));
@@ -875,32 +1274,65 @@ fn valid_v2_analyze_response(fields: &Map<String, Value>) -> bool {
         || link_targets.iter().any(|target| !node_ids.contains(target))
         || nodes.iter().filter(|value| value.get("kind").and_then(Value::as_str) == Some("filename")).count() != 1
     { return false; }
+    if export_allowed {
+        for value in nodes.iter().filter(|value| {
+            value.get("kind").and_then(Value::as_str) == Some("relationship")
+        }) {
+            let Some(node) = value.as_object() else { return false };
+            let Some(path) = node.get("structural_path").and_then(Value::as_str) else { return false };
+            let Some(source_part) = docx_relationship_source_path(path) else { return false };
+            let Some(expected_parent) = node_ids_by_path.get(source_part) else { return false };
+            if node.get("parent_id").and_then(Value::as_str) != Some(expected_parent.as_str()) {
+                return false;
+            }
+        }
+    }
     let complete_nodes = nodes.iter().all(|value| {
-        if value.get("id").and_then(Value::as_str) == Some(root_id) {
-            value.get("coverage").and_then(Value::as_str) == Some("inspected")
-        } else if value.get("id").and_then(Value::as_str) == Some("source-name") {
-            value.get("structural_path").and_then(Value::as_str) == Some("/source-filename")
-                && value.get("kind").and_then(Value::as_str) == Some("filename")
-                && value.get("coverage").and_then(Value::as_str) == Some("excluded_by_policy")
-                && value.get("extractor").and_then(Value::as_str) == Some("generic-output-name.v1")
-                && value.get("block_code").is_some_and(Value::is_null)
+        let Some(node) = value.as_object() else { return false };
+        let id = node.get("id").and_then(Value::as_str).unwrap_or_default();
+        let kind = node.get("kind").and_then(Value::as_str).unwrap_or_default();
+        let path = node.get("structural_path").and_then(Value::as_str).unwrap_or_default();
+        let coverage = node.get("coverage").and_then(Value::as_str).unwrap_or_default();
+        let role = node.get("detected_type").and_then(Value::as_str).unwrap_or_default();
+        let extractor = node.get("extractor").and_then(Value::as_str).unwrap_or_default();
+        if id == root_id {
+            kind == "container" && path == "/" && coverage == "inspected"
+        } else if id == "source-name" {
+            path == "/source-filename"
+                && kind == "filename"
+                && coverage == "excluded_by_policy"
+                && extractor == "generic-output-name.v1"
+                && node.get("block_code").is_some_and(Value::is_null)
+        } else if kind == "zip_entry" && is_docx_text_part_path(path, role) {
+            coverage == "inspected"
+                && node.get("visibility").and_then(Value::as_str) == Some("visible")
+                && node.get("block_code").is_some_and(Value::is_null)
+                && extractor == "docx.inventory-gate.v1"
+        } else if kind == "zip_entry" && is_docx_declared_exclusion(role) {
+            let expected_coverage = match role {
+                "docx.properties" | "docx.ancillary_xml" | "docx.media_opaque" => {
+                    coverage == "excluded_by_policy"
+                }
+                "docx.relationships" | "docx.content_types" => coverage == "inspected",
+                _ => false,
+            };
+            is_docx_declared_exclusion_path(path, role)
+                && expected_coverage
+                && node.get("visibility").and_then(Value::as_str) == Some("metadata")
+                && node.get("block_code").is_some_and(Value::is_null)
+                && extractor == "docx.inventory-gate.v1"
+        } else if kind == "relationship" {
+            coverage == "inspected"
+                && is_docx_relationship_path(path)
+                && node.get("visibility").and_then(Value::as_str) == Some("metadata")
+                && node.get("block_code").is_some_and(Value::is_null)
+                && extractor == "docx.inventory-gate.v1"
         } else {
-            value.get("coverage").and_then(Value::as_str) == Some("inspected")
+            false
         }
     });
     if export_allowed && !complete_nodes { return false; }
-    if export_allowed {
-        let bodies: Vec<&Value> = nodes.iter().filter(|value| {
-            value.get("kind").and_then(Value::as_str) == Some("zip_entry")
-                && value.get("structural_path").and_then(Value::as_str) == Some("/word/document.xml")
-                && value.get("detected_type").and_then(Value::as_str) == Some("docx.body")
-                && value.get("coverage").and_then(Value::as_str) == Some("inspected")
-        }).collect();
-        if bodies.len() != 1 || texts.len() != 1
-            || texts[0].get("surface_id").and_then(Value::as_str)
-                != bodies[0].get("id").and_then(Value::as_str)
-        { return false; }
-    }
+    if export_allowed && export_body_count != 1 { return false; }
     // Require every node to reach the declared root. This rejects self-parent
     // links and any detached cycle without relying on input order.
     for id in &node_ids {
@@ -914,14 +1346,31 @@ fn valid_v2_analyze_response(fields: &Map<String, Value>) -> bool {
     }
 
     let mut text_data: HashMap<String, (&str, String, usize)> = HashMap::new();
+    let mut text_surface_ids = HashSet::new();
+    let mut text_surface_paths: HashMap<String, String> = HashMap::new();
     for value in texts {
         let Some(text) = value.as_object() else { return false };
         if !exact_keys(text, &["id", "surface_id", "text"]) { return false; }
         let Some(id) = nonempty_string(text, "id") else { return false };
         let Some(surface) = nonempty_string(text, "surface_id") else { return false };
         let Some(content) = text.get("text").and_then(Value::as_str) else { return false };
-        if !node_ids.contains(surface) || text_data.insert(id.to_owned(), (content, surface.to_owned(), content.chars().count())).is_some() { return false; }
+        let Some(surface_path) = node_paths_by_id.get(surface) else { return false };
+        if !structural_paths.get(surface_path).is_some_and(|(kind, role)| {
+            kind == "zip_entry"
+                && role.as_deref().is_some_and(|role| is_docx_text_part_path(surface_path, role))
+        }) || text_surface_paths.insert(surface.to_owned(), surface_path.clone()).is_some()
+        {
+            return false;
+        }
+        if !node_ids.contains(surface)
+            || (export_allowed
+                && (!export_text_surface_ids.contains(surface) || !text_surface_ids.insert(surface.to_owned())))
+            || text_data.insert(id.to_owned(), (content, surface.to_owned(), content.chars().count())).is_some()
+        { return false; }
     }
+    if export_allowed
+        && (texts.len() != export_text_surface_ids.len() || text_surface_ids != export_text_surface_ids)
+    { return false; }
 
     let mut span_data: HashMap<String, (String, String, usize, usize)> = HashMap::new();
     let mut span_byte_ranges: HashMap<String, (Option<usize>, Option<usize>)> = HashMap::new();
@@ -942,16 +1391,31 @@ fn valid_v2_analyze_response(fields: &Map<String, Value>) -> bool {
         if surface != text_surface || start >= end || end > *text_len || channel != "native_text" || norm != "identity.v1" { return false; }
         let Some(ranges) = span.get("source_ranges").and_then(Value::as_array) else { return false };
         if ranges.is_empty() { return false; }
-        for range_value in ranges {
+        let Some(location) = span.get("location").and_then(Value::as_object) else { return false };
+        if !exact_keys(location, &["type", "part", "node_indices"])
+            || location.get("type").and_then(Value::as_str) != Some("docx_xml")
+        {
+            return false;
+        }
+        let Some(location_part) = location.get("part").and_then(Value::as_str) else { return false };
+        if text_surface_paths.get(surface).map(String::as_str) != Some(location_part) {
+            return false;
+        }
+        let Some(node_indices) = location.get("node_indices").and_then(Value::as_array) else { return false };
+        if node_indices.len() != ranges.len() { return false; }
+        for (range_value, node_index_value) in ranges.iter().zip(node_indices) {
             let Some(range) = range_value.as_object() else { return false };
+            let Some(node_index) = node_index_value.as_u64() else { return false };
+            let Ok(node_index) = usize::try_from(node_index) else { return false };
             if !exact_keys(range, &["node_path", "start", "end"])
-                || !nonempty_string(range, "node_path").is_some_and(|path| is_docx_text_node_path(path, &structural_paths))
+                || !nonempty_string(range, "node_path").is_some_and(|path| {
+                    let expected_path = format!("{location_part}:#w:t[{node_index}]");
+                    path == expected_path.as_str() && is_docx_text_node_path(path, &structural_paths)
+                })
                 || !range.get("start").and_then(Value::as_u64).is_some()
                 || !range.get("end").and_then(Value::as_u64).is_some_and(|e| e > range.get("start").and_then(Value::as_u64).unwrap_or(u64::MAX))
             { return false; }
         }
-        let Some(location) = span.get("location").and_then(Value::as_object) else { return false };
-        if !matches!(location.get("type").and_then(Value::as_str), Some("docx_xml")) { return false; }
         let owned_id = id.to_owned();
         let owned_logical_id = logical_id.to_owned();
         if span_data.insert(owned_id.clone(), (owned_logical_id.clone(), surface.to_owned(), start, end)).is_some() { return false; }
@@ -997,8 +1461,24 @@ fn valid_v2_analyze_response(fields: &Map<String, Value>) -> bool {
         let Some(value_text) = finding.get("value").and_then(Value::as_str) else { return false };
         let Some(context) = finding.get("context").and_then(Value::as_str) else { return false };
         if !finding_ids.insert(id.to_owned())
-            || !matches!(category, "email" | "phone" | "inn" | "snils" | "person")
-            || !matches!(confidence, "certain" | "possible")
+            || !matches!(
+                category,
+                "email"
+                    | "phone"
+                    | "inn"
+                    | "snils"
+                    | "person"
+                    | "address"
+                    | "passport"
+                    | "birthdate"
+                    | "account"
+                    | "organization"
+                    | "ogrn"
+                    | "kpp"
+                    | "document"
+                    | "vehicle"
+            )
+            || confidence != "possible"
             || !nonempty_string(finding, "reason").is_some()
             || !nonempty_string(finding, "origin").is_some()
             || context.chars().count() > 100
@@ -1107,12 +1587,93 @@ fn validate_v2_request(object: &mut Map<String, Value>, state: &BridgeState) -> 
     Ok(())
 }
 
+fn structured_decision_shapes_match(value: Option<&Value>) -> bool {
+    let Some(decisions) = value.and_then(Value::as_array) else { return false };
+    let mut ids = HashSet::with_capacity(decisions.len());
+    decisions.iter().all(|value| {
+        let Some(decision) = value.as_object() else { return false };
+        let Some(id) = decision.get("id").and_then(Value::as_str) else { return false };
+        exact_keys(decision, &["id", "action"])
+            && !id.is_empty()
+            && matches!(decision.get("action").and_then(Value::as_str), Some("redact" | "keep"))
+            && ids.insert(id)
+    })
+}
+
+fn validate_v3_request(object: &mut Map<String, Value>, state: &BridgeState) -> Result<(), Value> {
+    let error = |code, message| safe_error_version(3, code, message);
+    let operation = match object.get("op").and_then(Value::as_str) {
+        Some("analyze") if exact_keys(object, &["v", "op", "path"]) => "analyze",
+        Some("export") if exact_keys(object, &[
+            "v", "op", "path", "source_sha256", "profile", "manifest_digest", "output_dir", "decisions",
+        ]) => "export",
+        Some("analyze" | "export") => return Err(error("INVALID_REQUEST", "Некорректные поля запроса.")),
+        _ => return Err(error("INVALID_REQUEST", "Операция не поддерживается.")),
+    };
+    let path = object
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| error("INVALID_REQUEST", "Некорректный путь к файлу."))?;
+    let real = selected_path(path, state)
+        .map_err(|_| error("FILE_NOT_SELECTED", "Выберите файл через диалог приложения."))?;
+    let profile = structured_profile_for_path(&real)
+        .ok_or_else(|| error("UNSUPPORTED_PROFILE", "Поддерживаются XML, CSV и JSON."))?;
+    object.insert(
+        "path".into(),
+        Value::String(path_string(&real).map_err(|_| error("INVALID_REQUEST", "Некорректный путь к файлу."))?),
+    );
+    if operation == "export" {
+        if !object.get("source_sha256").and_then(Value::as_str).is_some_and(is_hex_sha256)
+            || !object.get("manifest_digest").and_then(Value::as_str).is_some_and(is_hex_sha256)
+            || object.get("profile").and_then(Value::as_str) != Some(profile)
+        {
+            return Err(error("INVALID_REQUEST", "Некорректный профиль экспорта или отпечаток."));
+        }
+        if !structured_decision_shapes_match(object.get("decisions")) {
+            return Err(error("INVALID_DECISIONS", "Некорректный список решений."));
+        }
+        let directory = object
+            .get("output_dir")
+            .and_then(Value::as_str)
+            .ok_or_else(|| error("INVALID_REQUEST", "Некорректная папка сохранения."))?;
+        let real_dir = selected_dir(directory, state)
+            .map_err(|_| error("OUTPUT_DIR_NOT_SELECTED", "Выберите папку через диалог приложения."))?;
+        object.insert(
+            "output_dir".into(),
+            Value::String(path_string(&real_dir).map_err(|_| error("INVALID_REQUEST", "Некорректная папка сохранения."))?),
+        );
+        let analysis = state
+            .analyzed_structured
+            .lock()
+            .map_err(|_| error("ANALYSIS_REQUIRED", "Состояние анализа недоступно."))?
+            .get(&real)
+            .cloned()
+            .ok_or_else(|| error("ANALYSIS_REQUIRED", "Сначала проверьте этот файл в текущем сеансе."))?;
+        if object.get("source_sha256").and_then(Value::as_str) != Some(analysis.source_sha256.as_str()) {
+            return Err(error("SOURCE_CHANGED", "Исходный хеш не совпадает с анализом."));
+        }
+        if object.get("manifest_digest").and_then(Value::as_str) != Some(analysis.manifest_digest.as_str()) {
+            return Err(error("MANIFEST_CHANGED", "Отпечаток структуры не совпадает с анализом."));
+        }
+        if analysis.profile != profile {
+            return Err(error("UNSUPPORTED_PROFILE", "Профиль не совпадает с анализом."));
+        }
+        if !structured_decisions_match(&analysis, object.get("decisions")) {
+            return Err(error("INVALID_DECISIONS", "Требуются решения по всем находкам анализа."));
+        }
+    }
+    Ok(())
+}
+
 fn validate_request(request: &mut Value, state: &BridgeState) -> Result<(), Value> {
     let Some(object) = request.as_object_mut() else {
         return Err(safe_error("BAD_REQUEST", "Некорректный запрос."));
     };
     if object.get("v") == Some(&json!(2)) {
         return validate_v2_request(object, state);
+    }
+    if object.get("v") == Some(&json!(3)) {
+        return validate_v3_request(object, state);
     }
     if object.get("v") != Some(&json!(1)) {
         return Err(safe_error("UNSUPPORTED_VERSION", "Версия запроса не поддерживается."));
@@ -1273,6 +1834,33 @@ async fn send_to_sidecar(app: &AppHandle, request: &Value) -> Result<Value, Valu
             return Err(error("ENGINE_PROTOCOL", "Некорректный ответ ядра."));
         }
     }
+    if version == 3 {
+        let Some(fields) = response.as_object() else {
+            return Err(error("ENGINE_PROTOCOL", "Некорректный ответ ядра."));
+        };
+        let shape_ok = match (request.get("op").and_then(Value::as_str), response.get("ok")) {
+            (_, Some(Value::Bool(false))) => exact_keys(fields, &["v", "ok", "error"])
+                && fields.get("error").and_then(Value::as_object).is_some_and(|e| {
+                    exact_keys(e, &["code", "message"])
+                        && e.get("code").and_then(Value::as_str).is_some_and(|v| !v.is_empty())
+                        && e.get("message").and_then(Value::as_str).is_some()
+                }),
+            (Some("analyze"), Some(Value::Bool(true))) => exact_keys(fields, &[
+                "v", "ok", "document", "preview", "findings", "surfaces", "manifest_digest",
+            ]),
+            (Some("export"), Some(Value::Bool(true))) => exact_keys(fields, &["v", "ok", "output"])
+                && fields.get("output").and_then(Value::as_object).is_some_and(|output| {
+                    exact_keys(output, &[
+                        "path", "sha256", "profile", "verified", "reopened", "source_sha256",
+                        "manifest_digest", "redacted", "kept", "residual_findings", "declared_losses",
+                    ])
+                }),
+            _ => false,
+        };
+        if !shape_ok {
+            return Err(error("ENGINE_PROTOCOL", "Некорректный ответ ядра."));
+        }
+    }
     Ok(response)
 }
 
@@ -1312,9 +1900,18 @@ async fn engine_request(
     }
     // One request at a time: the second call waits while the first is in progress.
     let _single_job = state.engine_queue.lock().await;
+    // Recheck session state after entering the serialized bridge. An analyze
+    // request queued ahead of this export may have replaced its registry entry.
+    if let Err(error) = validate_request(&mut request, &state) {
+        return Ok(error);
+    }
     let v2_analyze = request.get("v") == Some(&json!(2))
         && request.get("op").and_then(Value::as_str) == Some("analyze");
     let v2_export = request.get("v") == Some(&json!(2))
+        && request.get("op").and_then(Value::as_str) == Some("export");
+    let v3_analyze = request.get("v") == Some(&json!(3))
+        && request.get("op").and_then(Value::as_str) == Some("analyze");
+    let v3_export = request.get("v") == Some(&json!(3))
         && request.get("op").and_then(Value::as_str) == Some("export");
     if v2_analyze {
         if let Some(path) = request.get("path").and_then(Value::as_str) {
@@ -1325,9 +1922,20 @@ async fn engine_request(
             }
         }
     }
+    if v3_analyze {
+        if let Some(path) = request.get("path").and_then(Value::as_str) {
+            if let Ok(real) = Path::new(path).canonicalize() {
+                if let Err(code) = invalidate_structured_analysis(&real, &state) {
+                    return Ok(safe_error_version(3, code, "Состояние анализа недоступно."));
+                }
+            }
+        }
+    }
 
     let mut sidecar_request = request.clone();
     let mut host_source_sha256 = None;
+    let mut host_structured_size = None;
+    let mut host_structured_profile = None;
     if v2_analyze || v2_export {
         let source_text = request.get("path").and_then(Value::as_str).unwrap_or_default();
         let source_path = Path::new(source_text);
@@ -1373,6 +1981,42 @@ async fn engine_request(
         };
         host_source_sha256 = Some(source_sha256);
     }
+    if v3_analyze || v3_export {
+        let source_text = request.get("path").and_then(Value::as_str).unwrap_or_default();
+        let source_path = Path::new(source_text);
+        let source_bytes = match read_structured_snapshot(source_path) {
+            Ok(bytes) => bytes,
+            Err("RESOURCE_LIMIT") => {
+                return Ok(safe_error_version(3, "RESOURCE_LIMIT", "Файл превышает ограничение обработки 2 МиБ."));
+            }
+            Err("UNSUPPORTED_PROFILE") => {
+                return Ok(safe_error_version(3, "UNSUPPORTED_PROFILE", "Поддерживаются XML, CSV и JSON."));
+            }
+            Err(_) => {
+                return Ok(safe_error_version(3, "READ_FAILED", "Не удалось прочитать выбранный файл."));
+            }
+        };
+        let source_sha256 = format!("{:x}", Sha256::digest(&source_bytes));
+        let profile = structured_profile_for_path(source_path)
+            .ok_or_else(|| "Некорректный профиль структурированного файла.".to_owned())?;
+        if v3_export
+            && request.get("source_sha256").and_then(Value::as_str) != Some(source_sha256.as_str())
+        {
+            return Ok(safe_error_version(3, "SOURCE_CHANGED", "Исходный файл изменился после анализа."));
+        }
+        sidecar_request = match structured_snapshot_request(&request, source_path, &source_bytes) {
+            Ok(snapshot) => snapshot,
+            Err("RESOURCE_LIMIT") => {
+                return Ok(safe_error_version(3, "RESOURCE_LIMIT", "Файл превышает ограничение обработки 2 МиБ."));
+            }
+            Err(_) => {
+                return Ok(safe_error_version(3, "INVALID_REQUEST", "Некорректный снимок выбранного файла."));
+            }
+        };
+        host_source_sha256 = Some(source_sha256);
+        host_structured_size = Some(source_bytes.len());
+        host_structured_profile = Some(profile);
+    }
 
     // DOCX is passed to Python as one bounded immutable snapshot. The sidecar
     // cannot reopen a renderer-selected path between validation and inspection.
@@ -1386,11 +2030,30 @@ async fn engine_request(
             }
         }
     }
-    if request.get("op").and_then(Value::as_str) == Some("export")
-        && response.get("ok") == Some(&Value::Bool(true))
-    {
-        if let Err(error) = authorize_export(&response, &request, &state) {
-            return Ok(error);
+    if v3_analyze && response.get("ok") == Some(&Value::Bool(true)) {
+        if let (Some(source_sha256), Some(source_size), Some(profile)) = (
+            host_source_sha256.as_deref(), host_structured_size, host_structured_profile,
+        ) {
+            if let Err(error) = remember_structured_analysis(
+                &request, &response, source_sha256, source_size, profile, &state,
+            ) {
+                return Ok(error);
+            }
+        }
+    }
+    if response.get("ok") == Some(&Value::Bool(true)) {
+        if v2_export {
+            if let Err(error) = authorize_export(&response, &request, &state) {
+                return Ok(error);
+            }
+        } else if v3_export {
+            if let Err(error) = authorize_structured_export(&response, &request, &state) {
+                return Ok(error);
+            }
+        } else if request.get("op").and_then(Value::as_str) == Some("export") {
+            if let Err(error) = authorize_export(&response, &request, &state) {
+                return Ok(error);
+            }
         }
     }
     Ok(response)
@@ -1417,14 +2080,21 @@ pub fn run() {
 mod tests {
     use super::{
         analyzed_docx_from_response, authorize_export, canonical_manifest_digest,
-        consume_docx_loss_consent, decision_ids_match, invalidate_docx_analysis,
+        authorize_structured_export, consume_docx_loss_consent, decision_ids_match,
+        invalidate_docx_analysis, invalidate_structured_analysis, remember_structured_analysis,
         valid_v2_analyze_response, validate_v2_request, verify_output_bytes,
-        v2_part_checks_match, v2_sidecar_snapshot_request, read_docx_snapshot, AnalyzedDocx,
+        v2_part_checks_match, v2_sidecar_snapshot_request, read_docx_snapshot,
+        registered_output_digest, structured_snapshot_request, validate_v3_request,
+        is_docx_text_node_path, is_docx_text_part_path, is_docx_declared_exclusion_path,
+        AnalyzedDocx, AnalyzedStructured,
         BridgeState, DocxLossConsent, MAX_DOCX_SOURCE_BYTES, MAX_VERIFIED_OUTPUT,
+        MAX_STRUCTURED_SOURCE_BYTES, valid_structured_analyze_response,
+        read_structured_snapshot,
     };
     use serde_json::{json, Map, Value};
     use sha2::{Digest, Sha256};
     use std::{
+        collections::HashMap,
         fs,
         path::{Path, PathBuf},
         sync::atomic::{AtomicU64, Ordering},
@@ -1462,7 +2132,7 @@ mod tests {
             "document": {
                 "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 "size": 3,
-                "profile": "docx.simple-main-text-to-txt.v1",
+                "profile": "docx.word-text-to-txt.v2",
                 "coverage": "complete",
                 "export_allowed": true,
                 "block_codes": [],
@@ -1497,7 +2167,9 @@ mod tests {
                 "id": "span-0", "surface_id": "body", "channel": "native_text",
                 "logical_text_id": "main-text", "start": 0, "end": 3,
                 "source_ranges": [{"node_path": "/word/document.xml:#w:t[0]", "start": 0, "end": 3}],
-                "location": {"type": "docx_xml"}, "normalization_version": "identity.v1"
+                "location": {
+                    "type": "docx_xml", "part": "/word/document.xml", "node_indices": [0]
+                }, "normalization_version": "identity.v1"
             }],
             "findings": [{
                 "id": "finding-0", "category": "email", "span_ids": ["span-0"],
@@ -1537,6 +2209,329 @@ mod tests {
     }
 
     #[test]
+    fn rust_accepts_engine_generated_docx_analysis_fixture() {
+        let value: Value = serde_json::from_str(include_str!("../tests/fixtures/word_analysis.json"))
+            .expect("engine DOCX analysis fixture");
+        let fields = value.as_object().expect("analysis response object");
+        assert!(valid_v2_analyze_response(fields));
+    }
+
+    #[test]
+    fn v2_rejects_declaring_inspected_package_graph_controls_as_losses() {
+        for path in ["/[Content_Types].xml", "/_rels/.rels"] {
+            let value: Value = serde_json::from_str(include_str!("../tests/fixtures/word_analysis.json"))
+                .expect("engine DOCX analysis fixture");
+            let mut fields = value.as_object().expect("analysis object").clone();
+            let nodes = fields.get_mut("manifest").and_then(Value::as_object_mut)
+                .and_then(|manifest| manifest.get_mut("nodes"))
+                .and_then(Value::as_array_mut).expect("manifest nodes");
+            let node = nodes.iter_mut().find(|node| {
+                node.get("structural_path").and_then(Value::as_str) == Some(path)
+            }).expect("graph control node");
+            node["coverage"] = json!("excluded_by_policy");
+            refresh_manifest_digest(&mut fields);
+            assert!(!valid_v2_analyze_response(&fields), "must inspect {path} before export");
+        }
+    }
+
+    #[test]
+    fn rust_accepts_engine_generated_structured_analysis_fixture() {
+        let value: Value = serde_json::from_str(include_str!("../tests/fixtures/structured_analysis.json"))
+            .expect("engine structured analysis fixture");
+        let document = value.get("document").expect("document");
+        assert!(valid_structured_analyze_response(
+            &value,
+            document.get("sha256").and_then(Value::as_str).expect("source digest"),
+            document.get("size").and_then(Value::as_u64).expect("source size") as usize,
+            document.get("profile").and_then(Value::as_str).expect("profile"),
+        ).is_some());
+    }
+
+    #[test]
+    fn structured_analysis_registry_is_bounded_to_128_sessions() {
+        let fixture: Value = serde_json::from_str(include_str!("../tests/fixtures/structured_analysis.json"))
+            .expect("engine structured analysis fixture");
+        let document = fixture.get("document").expect("document");
+        let source_sha256 = document.get("sha256").and_then(Value::as_str).expect("source digest");
+        let source_size = document.get("size").and_then(Value::as_u64).expect("source size") as usize;
+        let profile = document.get("profile").and_then(Value::as_str).expect("profile");
+        let dir = TestDir::new();
+        let state = BridgeState::default();
+
+        for index in 0..=128 {
+            let source = dir.0.join(format!("source-{index}.json"));
+            fs::write(&source, b"{}\n").expect("write source");
+            let request = json!({"path":source.to_str().expect("source path")});
+            remember_structured_analysis(
+                &request,
+                &fixture,
+                source_sha256,
+                source_size,
+                profile,
+                &state,
+            )
+            .expect("remember structured analysis");
+            assert!(state.analyzed_structured.lock().expect("analysis registry").len() <= 128);
+        }
+        assert_eq!(state.analyzed_structured.lock().expect("analysis registry").len(), 1);
+    }
+
+    #[test]
+    fn docx_validator_recognizes_only_known_text_and_declared_loss_roles() {
+        for (path, role) in [
+            ("/word/document.xml", "docx.body"),
+            ("/word/header12.xml", "docx.header"),
+            ("/word/footer2.xml", "docx.footer"),
+            ("/word/footnotes.xml", "docx.notes"),
+            ("/word/endnotes.xml", "docx.notes"),
+            ("/word/comments.xml", "docx.comments"),
+        ] {
+            assert!(is_docx_text_part_path(path, role), "expected text role: {role} {path}");
+        }
+        assert!(!is_docx_text_part_path("/word/unknown.xml", "docx.body"));
+        assert!(!is_docx_text_part_path("/word/document.xml", "docx.unknown"));
+
+        for (path, role) in [
+            ("/docProps/core.xml", "docx.properties"),
+            ("/word/styles.xml", "docx.ancillary_xml"),
+            ("/word/theme/theme1.xml", "docx.ancillary_xml"),
+            ("/word/media/image1.png", "docx.media_opaque"),
+            ("/word/_rels/document.xml.rels", "docx.relationships"),
+            ("/[Content_Types].xml", "docx.content_types"),
+        ] {
+            assert!(is_docx_declared_exclusion_path(path, role), "expected declared loss: {role} {path}");
+        }
+        assert!(!is_docx_declared_exclusion_path("/word/../../private.xml", "docx.ancillary_xml"));
+        assert!(!is_docx_declared_exclusion_path("/word/secret.xml", "docx.unknown"));
+
+        let structural = HashMap::from([
+            ("/word/header12.xml".to_owned(), ("zip_entry".to_owned(), Some("docx.header".to_owned()))),
+            ("/word/unknown.xml".to_owned(), ("zip_entry".to_owned(), Some("docx.unknown".to_owned()))),
+        ]);
+        assert!(is_docx_text_node_path("/word/header12.xml:#w:t[4]", &structural));
+        assert!(!is_docx_text_node_path("/word/unknown.xml:#w:t[4]", &structural));
+    }
+
+    #[test]
+    fn v2_accepts_expanded_possible_detector_categories_but_rejects_unknown_or_certain() {
+        for category in [
+            "email", "phone", "inn", "snils", "person", "address", "passport",
+            "birthdate", "account", "organization", "ogrn", "kpp", "document", "vehicle",
+        ] {
+            let mut value = response();
+            value.get_mut("findings").and_then(Value::as_array_mut).expect("findings")[0]["category"] = json!(category);
+            assert!(valid_v2_analyze_response(&value), "category should be accepted: {category}");
+        }
+        let mut unknown = response();
+        unknown.get_mut("findings").and_then(Value::as_array_mut).expect("findings")[0]["category"] = json!("unknown_category");
+        assert!(!valid_v2_analyze_response(&unknown));
+        let mut certain = response();
+        certain.get_mut("findings").and_then(Value::as_array_mut).expect("findings")[0]["confidence"] = json!("certain");
+        assert!(!valid_v2_analyze_response(&certain));
+    }
+
+    #[test]
+    fn structured_snapshot_request_uses_only_an_immutable_named_snapshot() {
+        let request = json!({"v":3,"op":"analyze","path":"source.json"});
+        let snapshot = structured_snapshot_request(&request, Path::new("folder/source.json"), b"{}")
+            .expect("structured snapshot");
+        assert!(snapshot.get("path").is_none());
+        assert_eq!(snapshot["source_name"], "source.json");
+        assert_eq!(snapshot["source_bytes_b64"], "e30=");
+    }
+
+    #[test]
+    fn structured_host_snapshot_enforces_the_two_mib_limit() {
+        let dir = TestDir::new();
+        let source = dir.0.join("oversized.json");
+        fs::write(&source, vec![0; MAX_STRUCTURED_SOURCE_BYTES as usize + 1])
+            .expect("write oversized structured file");
+        assert_eq!(read_structured_snapshot(&source), Err("RESOURCE_LIMIT"));
+    }
+
+    fn structured_test_analysis() -> AnalyzedStructured {
+        AnalyzedStructured {
+            source_sha256: "a".repeat(64),
+            profile: "json.tree.v1".into(),
+            manifest_digest: "b".repeat(64),
+            finding_ids: std::collections::HashSet::from(["finding-1".to_owned()]),
+            finding_values: HashMap::from([("finding-1".to_owned(), "private".to_owned())]),
+        }
+    }
+
+    #[test]
+    fn structured_export_request_requires_the_exact_session_analysis_and_decisions() {
+        let dir = TestDir::new();
+        let source = dir.0.join("source.json");
+        fs::write(&source, b"{}\n").expect("write source");
+        let output_dir = dir.0.join("output");
+        fs::create_dir(&output_dir).expect("create output directory");
+        let source_real = source.canonicalize().expect("canonical source");
+        let output_real = output_dir.canonicalize().expect("canonical output directory");
+        let state = BridgeState::default();
+        state.selected_files.lock().expect("selected files").insert(source_real.clone());
+        *state.selected_output_dir.lock().expect("selected output directory") = Some(output_real.clone());
+        state.analyzed_structured.lock().expect("analysis registry")
+            .insert(source_real.clone(), structured_test_analysis());
+
+        let mut request = json!({
+            "v":3,"op":"export","path":source_real.to_str().expect("source path"),
+            "source_sha256":"a".repeat(64),"profile":"json.tree.v1",
+            "manifest_digest":"b".repeat(64),"output_dir":output_real.to_str().expect("output path"),
+            "decisions":[{"id":"finding-1","action":"redact"}]
+        }).as_object().expect("request object").clone();
+        assert!(validate_v3_request(&mut request, &state).is_ok());
+
+        request.insert("manifest_digest".into(), json!("c".repeat(64)));
+        let error = validate_v3_request(&mut request, &state).expect_err("stale manifest must fail");
+        assert_eq!(error["error"]["code"], "MANIFEST_CHANGED");
+
+        request.insert("manifest_digest".into(), json!("b".repeat(64)));
+        request.insert("decisions".into(), json!([]));
+        let error = validate_v3_request(&mut request, &state).expect_err("missing decision must fail");
+        assert_eq!(error["error"]["code"], "INVALID_DECISIONS");
+    }
+
+    #[test]
+    fn structured_reanalysis_clears_the_prior_session_record() {
+        let dir = TestDir::new();
+        let source = dir.0.join("source.json");
+        fs::write(&source, b"{}\n").expect("write source");
+        let source_real = source.canonicalize().expect("canonical source");
+        let state = BridgeState::default();
+        state.analyzed_structured.lock().expect("analysis registry")
+            .insert(source_real.clone(), structured_test_analysis());
+        assert!(invalidate_structured_analysis(&source_real, &state).is_ok());
+        assert!(!state.analyzed_structured.lock().expect("analysis registry").contains_key(&source_real));
+    }
+
+    #[test]
+    fn structured_export_authorizes_reopened_digest_and_only_that_same_extension_output() {
+        let dir = TestDir::new();
+        let output_dir = dir.0.canonicalize().expect("canonical output directory");
+        let source = dir.0.join("source.json");
+        fs::write(&source, b"{}\n").expect("write source");
+        let source_real = source.canonicalize().expect("canonical source");
+        let output = output_dir.join("neitra-0123456789abcdef0123456789abcdef.json");
+        let bytes = b"{\"x\":\"[REDACTED]\"}\n";
+        fs::write(&output, bytes).expect("write output");
+        let output_real = output.canonicalize().expect("canonical output");
+        let digest = format!("{:x}", Sha256::digest(bytes));
+        let state = BridgeState::default();
+        *state.selected_output_dir.lock().expect("selected output directory") = Some(output_dir.clone());
+        state.analyzed_structured.lock().expect("analysis registry")
+            .insert(source_real.clone(), structured_test_analysis());
+
+        let request = json!({
+            "v":3,"op":"export","path":source_real.to_str().expect("source path"),
+            "source_sha256":"a".repeat(64),"profile":"json.tree.v1",
+            "manifest_digest":"b".repeat(64),"output_dir":output_dir.to_str().expect("output directory"),
+            "decisions":[{"id":"finding-1","action":"redact"}]
+        });
+        let response = json!({"v":3,"ok":true,"output":{
+            "path":output_real.to_str().expect("output path"),"sha256":digest,
+            "profile":"json.tree.v1","verified":true,"reopened":true,
+            "source_sha256":"a".repeat(64),"manifest_digest":"b".repeat(64),
+            "redacted":1,"kept":0,"residual_findings":0,
+            "declared_losses":["json-lexical-normalization.v1"]
+        }});
+        assert!(authorize_structured_export(&response, &request, &state).is_ok());
+        assert_eq!(registered_output_digest(&output_real, &state).as_deref(), Some(digest.as_str()));
+
+        let same_extension = output_dir.join("another.json");
+        fs::write(&same_extension, bytes).expect("write unregistered same-extension file");
+        let same_extension_real = same_extension.canonicalize().expect("canonical sibling");
+        assert_eq!(registered_output_digest(&same_extension_real, &state), Err("OUTPUT_NOT_REGISTERED"));
+    }
+
+    #[test]
+    fn structured_export_allows_a_verified_keep_with_remaining_candidate_count() {
+        let dir = TestDir::new();
+        let output_dir = dir.0.canonicalize().expect("canonical output directory");
+        let source = dir.0.join("source.json");
+        fs::write(&source, b"{}\n").expect("write source");
+        let source_real = source.canonicalize().expect("canonical source");
+        let output = output_dir.join("neitra-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json");
+        let bytes = b"{\"x\":\"private\"}\n";
+        fs::write(&output, bytes).expect("write output");
+        let output_real = output.canonicalize().expect("canonical output");
+        let digest = format!("{:x}", Sha256::digest(bytes));
+        let state = BridgeState::default();
+        *state.selected_output_dir.lock().expect("selected output directory") = Some(output_dir.clone());
+        state.analyzed_structured.lock().expect("analysis registry")
+            .insert(source_real.clone(), structured_test_analysis());
+        let request = json!({
+            "v":3,"op":"export","path":source_real.to_str().expect("source path"),
+            "source_sha256":"a".repeat(64),"profile":"json.tree.v1",
+            "manifest_digest":"b".repeat(64),"output_dir":output_dir.to_str().expect("output directory"),
+            "decisions":[{"id":"finding-1","action":"keep"}]
+        });
+        let response = json!({"v":3,"ok":true,"output":{
+            "path":output_real.to_str().expect("output path"),"sha256":digest,
+            "profile":"json.tree.v1","verified":true,"reopened":true,
+            "source_sha256":"a".repeat(64),"manifest_digest":"b".repeat(64),
+            "redacted":0,"kept":1,"residual_findings":1,
+            "declared_losses":["json-lexical-normalization.v1"]
+        }});
+        assert!(authorize_structured_export(&response, &request, &state).is_ok());
+
+        let mut false_zero = response.clone();
+        false_zero["output"]["residual_findings"] = json!(0);
+        assert!(authorize_structured_export(&false_zero, &request, &state).is_err());
+
+        let mut forged_counts = response;
+        forged_counts["output"]["kept"] = json!(0);
+        assert!(authorize_structured_export(&forged_counts, &request, &state).is_err());
+    }
+
+    #[test]
+    fn v2_export_counters_must_match_keep_decisions_and_residual_findings() {
+        let dir = TestDir::new();
+        let output_dir = dir.0.canonicalize().expect("canonical output directory");
+        let source = dir.0.join("source.docx");
+        fs::write(&source, b"synthetic DOCX source").expect("write source");
+        let source_real = source.canonicalize().expect("canonical source");
+        let output = output_dir.join("verified.txt");
+        let bytes = b"abc\n";
+        fs::write(&output, bytes).expect("write output");
+        let output_real = output.canonicalize().expect("canonical output");
+        let digest = format!("{:x}", Sha256::digest(bytes));
+        let state = BridgeState::default();
+        *state.selected_output_dir.lock().expect("selected output directory") = Some(output_dir.clone());
+        let analysis = export_analysis();
+        let source_sha256 = analysis.source_sha256.clone();
+        let manifest_digest = analysis.manifest_digest.clone();
+        state.analyzed_docx.lock().expect("analysis registry")
+            .insert(source_real.clone(), analysis);
+        let request = json!({
+            "v":2,"op":"export","path":source_real.to_str().expect("source path"),
+            "source_sha256":source_sha256,"manifest_digest":manifest_digest,
+            "output_dir":output_dir.to_str().expect("output directory"),
+            "output_profile":"docx.word-text-to-txt.v2",
+            "decisions":[{"id":"finding-0","action":"keep"}]
+        });
+        let response = json!({"output":{
+            "path":output_real.to_str().expect("output path"),"sha256":digest,
+            "profile":"docx.word-text-to-txt.v2","redacted":0,"kept":1,
+            "check":{
+                "status":"passed","source_sha256":source_sha256,"output_sha256":digest,
+                "output_profile":"docx.word-text-to-txt.v2","verifier":"synthetic.v1",
+                "reopened":true,"part_checks":valid_part_checks(),"residual_findings":1,
+                "declared_losses":["docx-to-plain-text.v1"],"failure_codes":[]
+            }
+        }});
+        assert!(authorize_export(&response, &request, &state).is_ok());
+
+        let mut false_zero = response.clone();
+        false_zero["output"]["check"]["residual_findings"] = json!(0);
+        assert!(authorize_export(&false_zero, &request, &state).is_err());
+
+        let mut forged_counts = response;
+        forged_counts["output"]["kept"] = json!(0);
+        assert!(authorize_export(&forged_counts, &request, &state).is_err());
+    }
+
+    #[test]
     fn v2_manifest_digest_matches_python_canonical_json_golden() {
         let value = response();
         let manifest = Value::Object(value.get("manifest").expect("manifest")
@@ -1552,6 +2547,18 @@ mod tests {
         let mut value = response();
         let document = value.get_mut("document").and_then(Value::as_object_mut).expect("document");
         document.insert("coverage".into(), Value::String("incomplete".into()));
+        assert!(!valid_v2_analyze_response(&value));
+    }
+
+    #[test]
+    fn v2_cannot_export_unknown_or_unsafe_docx_roles() {
+        let mut value = response();
+        let body = value["manifest"]["nodes"].as_array_mut().expect("nodes")
+            .iter_mut().find(|node| node["id"] == "body").expect("body");
+        body["detected_type"] = json!("docx.unknown");
+        body["coverage"] = json!("opaque");
+        body["block_code"] = json!("UNINSPECTED");
+        refresh_manifest_digest(&mut value);
         assert!(!valid_v2_analyze_response(&value));
     }
 

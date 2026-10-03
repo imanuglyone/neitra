@@ -1,3 +1,9 @@
+# Current contract notice — 2026-10-03
+
+The v1 TXT contract below remains unchanged. Historical v2 restrictions at the end describe the earlier minimal DOCX snapshot. The current DOCX profile is `docx.word-text-to-txt.v2`: body/tables, headers/footers, footnotes/endnotes/comments become TXT; known formatting, properties and media are excluded by declared policy. The native host obtains one-use loss consent; unknown or unsafe parts block export. See docs/architecture/FORMAT_CONTRACT_V2.md for current constraints.
+
+XML/CSV/JSON use the separate bounded snapshot v3 contract in docs/architecture/STRUCTURED_CONTRACT.md. They retain their extension and verify reopened structure against expected source-derived edits. Coverage describes inspected surfaces, never measured detection recall.
+
 # Нейтра — вертикальный срез v0.1
 
 Решение D-009: Tauri 2/Rust + React/TypeScript/Vite + Python 3.12 sidecar. Это новая кодовая база; установленный бинарный выпуск не является исходником. Контракт `v:1` ниже поддерживает **только текстовый файл UTF-8** (с BOM или без). `v:2` вводит узкий профиль DOCX, описанный в конце документа. Нет облака, обязательной LLM, локального HTTP-порта и фоновых сетевых запросов.
@@ -41,3 +47,4 @@ On synthetic UTF-8 input: find email and formatted RU phone; show context and ca
 Экспорт возможен только для незашифрованного минимального OPC DOCX из ровно `[Content_Types].xml`, `_rels/.rels`, `word/document.xml` с ограниченной грамматикой `w:p/w:r/w:t`, без других частей, свойств, стилей, исправлений, комментариев, вложений, изображений и активного содержимого. Выход — **TXT UTF-8**, не отредактированный DOCX; интерфейс отдельно просит подтвердить потерю оформления для каждого файла. Известное ограничение: сейчас Rust проверяет только литерал `accepted_loss_policy`, без собственного нативного диалога или одноразового подтверждения; это нужно закрыть до выпуска. Все находки требуют решения, а источник, манифест и IDs сверяются с анализом того же сеанса перед записью. Новый TXT создаётся во временном файле, повторно открывается и проверяется, публикуется под случайным именем, затем вновь читается; исходник не перезаписывается. Хост выдаёт право открыть результат только при `OutputCheck.status=passed` и совпадении пути/хеша.
 
 Текущая реализация и новый офлайн NSIS остаются диагностическими до прохождения Windows CI и ручной проверки GUI на целевом ПК. Обычные Word-документы чаще получат блокировку и предупреждение. `coverage:complete` относится к структуре **этого узкого профиля**, а не к полноте поиска ПДн; измеренного качества на реальных DOCX нет. PDF, XLSX, PPTX, CSV, XML, JSON, HTML, EML и ZIP присутствуют лишь в изолированных прототипах и не являются профилями приложения.
+

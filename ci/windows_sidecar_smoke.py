@@ -153,7 +153,7 @@ def main() -> None:
             source_sha256=document_v2["sha256"],
             manifest_digest=document_v2["manifest_digest"],
             output_dir=str(docx_output),
-            output_profile="docx.simple-main-text-to-txt.v1",
+            output_profile="docx.word-text-to-txt.v2",
             decisions=[
                 {"id": item["id"], "action": "redact"}
                 for item in analysis_v2["findings"]
@@ -179,7 +179,7 @@ def main() -> None:
             source_sha256=simple["document"]["sha256"],
             manifest_digest=simple["document"]["manifest_digest"],
             output_dir=str(docx_output),
-            output_profile="docx.simple-main-text-to-txt.v1",
+            output_profile="docx.word-text-to-txt.v2",
             decisions=[{"id": simple["findings"][0]["id"], "action": "redact"}],
         ))
         if not saved.get("ok") or saved["output"]["check"]["status"] != "passed" \
@@ -190,7 +190,37 @@ def main() -> None:
                 or output_docx_txt.read_text(encoding="utf-8") != "Contact: [СКРЫТО]" \
                 or simple_docx.read_bytes() != simple_raw:
             raise AssertionError("DOCX output or unchanged original did not match")
-    print("Frozen Windows sidecar: TXT and strict DOCX export, blocked DOCX trap passed")
+        structured_samples = [
+            ("fields.xml", b'<records note="hidden@example.org"><person>test@example.org</person><!--review@example.org--><?audit log@example.org?></records>', 4),
+            ("fields.csv", b'email;phone\r\ntest@example.org;+7 (999) 123-45-67\r\n', 2),
+            ("fields.json", b'{"email":"test@example.org","keep":42,"nested":["two@example.org"]}', 2),
+        ]
+        for source_name, raw, expected_count in structured_samples:
+            original_structured = folder / source_name
+            original_structured.write_bytes(raw)
+            snapshot = {"v": 3, "op": "analyze", "source_name": source_name,
+                        "source_bytes_b64": base64.b64encode(raw).decode("ascii")}
+            analyzed = request(executable, snapshot)
+            if not analyzed.get("ok") or len(analyzed.get("findings", [])) != expected_count:
+                raise AssertionError(f"Structured analyze failed for {source_name}: {analyzed.get('error', {}).get('code')}")
+            saved_structured = request(executable, {
+                **snapshot, "op": "export", "source_sha256": analyzed["document"]["sha256"],
+                "profile": analyzed["document"]["profile"], "manifest_digest": analyzed["manifest_digest"],
+                "output_dir": str(folder),
+                "decisions": [{"id": item["id"], "action": "redact"} for item in analyzed["findings"]],
+            })
+            if not saved_structured.get("ok") or saved_structured["output"].get("verified") is not True \
+                    or saved_structured["output"].get("reopened") is not True:
+                raise AssertionError(f"Structured export failed: {saved_structured.get('error', {}).get('code')}")
+            actual_path = Path(saved_structured["output"]["path"])
+            actual = actual_path.read_bytes()
+            if actual_path.parent.resolve() != folder.resolve() \
+                    or actual_path.suffix != original_structured.suffix \
+                    or original_structured.read_bytes() != raw \
+                    or hashlib.sha256(actual).hexdigest() != saved_structured["output"]["sha256"] \
+                    or any(item["value"] in actual.decode("utf-8") for item in analyzed["findings"]):
+                raise AssertionError("Structured output binding or source preservation failed")
+    print("Frozen Windows sidecar: TXT, DOCX, XML, CSV, JSON and blocked DOCX trap passed")
 
 
 if __name__ == "__main__":

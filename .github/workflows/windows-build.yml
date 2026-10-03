@@ -109,6 +109,18 @@ jobs:
         shell: pwsh
         run: .\ci\windows_installer_smoke.ps1
 
+      - name: Create invented GUI acceptance samples
+        shell: pwsh
+        run: python ci/create_acceptance_samples.py acceptance-samples
+
+      - name: Preserve GUI acceptance samples
+        uses: actions/upload-artifact@v4
+        with:
+          name: neitra-acceptance-samples
+          path: acceptance-samples/*
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Preserve diagnostic installer
         if: always()
         uses: actions/upload-artifact@v4

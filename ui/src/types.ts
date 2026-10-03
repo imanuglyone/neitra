@@ -1,4 +1,4 @@
-export type Category = 'email' | 'phone' | 'inn' | 'snils' | 'person'
+export type Category = 'email' | 'phone' | 'inn' | 'snils' | 'person' | 'address' | 'passport' | 'birthdate' | 'account' | 'organization' | 'ogrn' | 'kpp' | 'document' | 'vehicle'
 export type Confidence = 'certain' | 'possible'
 export type Decision = 'redact' | 'keep'
 
@@ -12,6 +12,7 @@ export interface Finding {
   confidence: Confidence
   origin: 'visible_text'
   reason: string
+  location?: string
 }
 
 export interface AnalyzeResult {
@@ -141,13 +142,39 @@ export interface ExportV2 {
   }
 }
 
+export interface StructuredFinding extends Finding {
+  surface_id: string
+  local_start: number
+  local_end: number
+}
+
+export interface AnalyzeStructured {
+  v: 3
+  ok: true
+  document: { sha256: string; size: number; profile: string; coverage: 'complete'; export_allowed: true }
+  preview: string
+  findings: StructuredFinding[]
+  surfaces: { id: string; location: string; text: string }[]
+  manifest_digest: string
+}
+
+export interface ExportStructured {
+  v: 3
+  ok: true
+  output: {
+    path: string; sha256: string; profile: string; verified: true; reopened: true
+    source_sha256: string; manifest_digest: string; redacted: number; kept: number
+    residual_findings: number; declared_losses: string[]
+  }
+}
+
 export interface EngineFailure {
-  v: 1 | 2
+  v: 1 | 2 | 3
   ok: false
   error: { code: string; message: string }
 }
 
-export type EngineResponse = AnalyzeResult | AnalyzeV2 | ExportResult | ExportV2 | EngineFailure
+export type EngineResponse = AnalyzeResult | AnalyzeV2 | AnalyzeStructured | ExportResult | ExportV2 | ExportStructured | EngineFailure
 
 export interface FileEntry {
   key: string
@@ -156,14 +183,14 @@ export interface FileEntry {
   size?: number
   source?: File
   status: 'queued' | 'analyzing' | 'ready' | 'unsupported' | 'error' | 'exporting' | 'exported'
-  result?: AnalyzeResult | AnalyzeV2
+  result?: AnalyzeResult | AnalyzeV2 | AnalyzeStructured
   displayFindings?: Finding[]
   blockedReason?: string
   decisions: Record<string, Decision>
   preview?: string
   previewError?: string
   error?: string
-  exportResult?: ExportResult | ExportV2
+  exportResult?: ExportResult | ExportV2 | ExportStructured
   verifiedPreview?: string
   verifiedPreviewError?: string
 }
@@ -174,4 +201,13 @@ export const categoryNames: Record<Category, string> = {
   inn: 'ИНН',
   snils: 'СНИЛС',
   person: 'ФИО',
+  address: 'Адрес',
+  passport: 'Документ',
+  birthdate: 'Дата рождения',
+  account: 'Банковский счёт',
+  organization: 'Организация',
+  ogrn: 'ОГРН',
+  kpp: 'КПП',
+  document: 'Реквизиты документа',
+  vehicle: 'Транспорт',
 }

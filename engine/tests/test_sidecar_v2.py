@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import base64
 from io import BytesIO
 import json
 import struct
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from zipfile import ZipFile
 
 from neitra_engine import sidecar
 from neitra_engine.sidecar import dispatch
@@ -25,6 +27,26 @@ class SidecarDispatchTests(unittest.TestCase):
         self.assertEqual(response["v"], 1)
         self.assertFalse(response["ok"])
         self.assertEqual(response["error"]["code"], "INVALID_REQUEST")
+
+    def test_v2_dispatch_preserves_word_text_profile(self) -> None:
+        parts = [
+            ("[Content_Types].xml", b'''<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>'''),
+            ("_rels/.rels", b'''<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="r" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>'''),
+            ("word/document.xml", b'''<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>sidecar@example.invalid</w:t></w:r></w:p></w:body></w:document>'''),
+        ]
+        data = BytesIO()
+        with ZipFile(data, "w") as archive:
+            for name, value in parts:
+                archive.writestr(name, value)
+        response = dispatch({
+            "v": 2, "op": "analyze", "source_name": "synthetic.docx",
+            "source_bytes_b64": base64.b64encode(data.getvalue()).decode("ascii"),
+        })
+        self.assertTrue(response["ok"], response)
+        self.assertEqual(response["document"]["profile"], "docx.word-text-to-txt.v2")
+        self.assertTrue(response["document"]["export_allowed"])
+        self.assertEqual(response["texts"][0]["text"], "sidecar@example.invalid")
+        self.assertEqual(response["spans"][0]["location"]["part"], "/word/document.xml")
 
 
 class SidecarFrameLimitTests(unittest.TestCase):

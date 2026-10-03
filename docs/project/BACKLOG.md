@@ -74,3 +74,8 @@
 | INST-RELEASE-001 | П+В/P1 | Схема выпуска подписанного установщика и проверка обновления/установки без admin. | Успешный диагностический V2-WIN-001, ENV-001, политика организации и сертификат. | Проверены чистая/offline Windows без WebView2, права пользователя, uninstall/upgrade сохранения настроек, подпись/хеш; получен явный release checklist и владелец сертификата. |
 | FMT-PROTO-AUDIT-001 | И/P1 | Установить реальное покрытие форматных прототипов и следующий вертикальный срез. | Read-only аудит engine/prototypes и текущего host/UI. | **Принято как факт-срез:** TXT и узкий DOCX→TXT доступны; CSV/JSON/XML/HTML/EML/ZIP/PDF/XLSX/PPTX не интегрированы в приложение. Заданы риски и приоритеты; не называть warning-only инвентаризаторы поддержкой экспорта. |
 | CSV-CONTRACT-001 | П/P1 | Утвердить отдельный CSV контракт до реализации. | CSV_CONTRACT_DRAFT.md, CSV-PROFILE-REVIEW-002; V2-WIN-001 CI passed on #10–#12/#14. | Черновик, не принят. Isolated spike подтверждает реализуемость узкого parser/verifier профиля только статически; тесты и независимый review ещё не приняты. UTF-8 без BOM/comma/CRLF/rectangular, 20,000 cells и 6 MiB response — гипотезы; export только при полном masking потенциально formula-risk cell. Excel/LibreOffice и production dialects требуют CI-прогона и продуктового решения. |
+
+
+## Приоритет пользователя — 03.10.2026
+
+DEV-FORMATS-UI-003: завершить Windows gate для крупного UI, обычных DOCX и XML/CSV/JSON, затем ручная приёмка. DETECT-XML-001: расширенные PII candidates по семантическим полям, независимая разметка private TEST.XML, измерение precision/recall. Цель ≥90% остаётся открытой; количество кандидатов не является метрикой.

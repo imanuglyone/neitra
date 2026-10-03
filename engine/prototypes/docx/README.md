@@ -52,14 +52,45 @@ receive an LF with no source node; `map_span()` refuses a range spanning it.
 `neitra_engine.core._findings` and attaches `source_ranges`. The caller must
 keep `text` and finding values out of logs and persistent diagnostics.
 
-This is **not** safe export. No TXT output is written or reopened. The planned
-loss of formatting, package structure, and editing semantics requires an
-explicit user decision, a shared manifest contract, independent output check,
-and adversarial testing before product use. The input is read as a bounded
-snapshot and hash checked around inventory/extraction, but this does not make
-the prototype a production-grade parser or protect against all concurrent
-source mutations.
+This prototype remains a strict three-part extraction experiment. The separate
+production adapter is documented below; its broader grammar and policy do not
+change this prototype's contract.
 
+## Engine profile: `docx.word-text-to-txt.v2`
+
+The sidecar accepts a DOCX byte snapshot up to 10 MiB. It inventories every ZIP
+entry, OPC content type, relationship, orphan, archive comment, and ZIP extra
+field before allowing export. The text projection covers `word/document.xml`,
+`word/headerN.xml`, `word/footerN.xml`, `word/footnotes.xml`,
+`word/endnotes.xml`, and `word/comments.xml`. Body text comes first; other text
+parts follow structural-path order. Paragraphs are traversed in document order,
+including paragraphs inside tables. `w:t` contributes its decoded text regardless of run formatting, `w:tab`
+becomes TAB, `w:br`/`w:cr` and paragraph boundaries become LF, and one LF joins
+separate parts in the output.
+
+Each supported XML part is an independent logical text surface. Finding offsets
+are half-open Unicode codepoint ranges local to that part; source ranges identify
+zero-based `w:t` nodes and local offsets. Detector matches do not cross part
+boundaries or synthetic separators. Every finding requires a `redact` or `keep`
+decision before export, and identical values cannot receive conflicting
+decisions.
+
+The output is verified plain UTF-8 text, not a rewritten DOCX. Formatting,
+styles, layout, images, known document properties, and package structure are
+omitted under `docx-to-plain-text.v1`. The source filename is also excluded by
+policy. Known properties, ancillary style/settings XML, and media are marked
+`excluded_by_policy` and are not scanned as text. Unknown or opaque parts,
+embedded objects, custom XML, signatures, unsupported relationships, tracked
+revisions, malformed XML, and unverified ZIP bytes block export. External link
+targets can appear in the transient relationship manifest but are never fetched.
+
+The host must explain the plain-text loss and obtain user consent before
+export; the current sidecar request has no separate consent token. `coverage:
+complete` means all surfaces allowed by this profile were processed and there
+are no blockers. It does not promise complete personal-data detection, inspect
+excluded properties/media, or preserve Word formatting. Production-adapter
+tests build synthetic packages and do not read private documents or depend on
+external fixtures.
 Sources: [Microsoft WordprocessingML structure](https://learn.microsoft.com/en-us/office/open-xml/word/structure-of-a-wordprocessingml-document),
 [Microsoft OPC parts](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/opc/parts-overview),
 [Microsoft OPC relationships](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/opc/relationships-overview),

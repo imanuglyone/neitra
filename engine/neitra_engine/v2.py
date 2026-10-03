@@ -1,7 +1,8 @@
-"""Experimental v2 DOCX gate with a strict minimal DOCX-to-TXT profile.
+"""Experimental v2 DOCX snapshot gate and verified Word-text-to-TXT exporter.
 
-Tauri exposes only this explicit narrow profile. Windows integration and
-target-PC verification remain pending. This module stays separate from TXT v1.
+DOCX inventory, extraction, and export stay separate from TXT v1. Export is
+limited to the explicit ``docx.word-text-to-txt.v2`` profile and fails closed
+when any required part or ZIP/OPC structure remains uninspected.
 """
 
 from __future__ import annotations
@@ -30,7 +31,7 @@ from .docx_minimal import (
 
 V = 2
 PROFILE = "docx.inventory-only.v1"
-OUTPUT_PROFILE = "docx.simple-main-text-to-txt.v1"
+OUTPUT_PROFILE = "docx.word-text-to-txt.v2"
 LOSS_POLICY = "docx-to-plain-text.v1"
 MAX_SOURCE_BYTES = 10 * 1024 * 1024
 HEX_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
@@ -156,7 +157,6 @@ def _verified_inventory(
     inspection: DocxInspection, raw: bytes, source_name: str,
 ) -> tuple[dict[str, Any], list[dict[str, str]], list[str]]:
     """Project inspected parts into the public transient v2 shape."""
-    eligible = inspection.eligible_for_text_export
     root = _node(
         ident="root", parent=None, path="/", ordinal=0, kind="container",
         declared="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -167,15 +167,18 @@ def _verified_inventory(
         ident="source-name", parent="root", path="/source-filename", ordinal=0,
         kind="filename", declared="text", detected="unicode_text",
         size=len(source_name.encode("utf-8")), digest=None, visibility="metadata",
-        coverage="excluded_by_policy" if eligible else "unsupported",
-        code=None if eligible else "FILENAME_NOT_SCANNED",
-        extractor="generic-output-name.v1" if eligible else "docx.inventory-gate.v1",
+        coverage="excluded_by_policy", code=None,
+        extractor="generic-output-name.v1",
     )
     nodes = [root, filename]
     id_by_path: dict[str, str] = {}
     counts: dict[str, int] = {}
     uninspected: list[dict[str, str]] = []
     codes = {block.code for block in inspection.blockers}
+    blockers_by_path: dict[str, list[str]] = {}
+    for blocker in inspection.blockers:
+        if blocker.part_path:
+            blockers_by_path.setdefault(blocker.part_path, []).append(blocker.code)
     if "ZIP_LAYOUT_UNINSPECTED" in codes:
         nodes.append(_node(
             ident="zip-layout", parent="root", path="/zip-structure", ordinal=0,
@@ -184,23 +187,22 @@ def _verified_inventory(
             code="ZIP_LAYOUT_UNINSPECTED",
         ))
         uninspected.append({"surface_id": "zip-layout", "code": "ZIP_LAYOUT_UNINSPECTED"})
-    if not eligible:
-        codes.add("DOCX_EXTRACTOR_PENDING")
-        uninspected.append({"surface_id": "root", "code": "DOCX_EXTRACTOR_PENDING"})
-        uninspected.append({"surface_id": "source-name", "code": "FILENAME_NOT_SCANNED"})
-        codes.add("FILENAME_NOT_SCANNED")
+    if "ZIP_COMMENT_UNREVIEWED" in codes:
+        uninspected.append({"surface_id": "zip-comment", "code": "ZIP_COMMENT_UNREVIEWED"})
     for index, part in enumerate(inspection.parts):
         ordinal = counts.get(part.path, 0)
         counts[part.path] = ordinal + 1
         ident = f"zip-{index}"
         id_by_path.setdefault(part.path, ident)
-        coverage = "inspected" if eligible else "opaque"
-        reason = None if eligible else part.block_code or "DOCX_EXTRACTOR_PENDING"
+        reason = part.block_code or next(iter(blockers_by_path.get(part.path, ())), None)
+        coverage = ("opaque" if reason else
+                    "excluded_by_policy" if part.coverage == "excluded_by_policy" else
+                    "inspected" if part.coverage in ("strict_text", "structural") else "opaque")
         nodes.append(_node(
             ident=ident, parent="root", path="/" + part.path, ordinal=ordinal,
             kind="zip_entry", declared=None, detected=f"docx.{part.role}",
             size=part.size, digest=part.sha256,
-            visibility="visible" if part.role == "body" else "metadata",
+            visibility="visible" if part.role in ("body", "header", "footer", "notes", "comments") else "metadata",
             coverage=coverage, code=reason,
         ))
         if reason:
@@ -215,8 +217,8 @@ def _verified_inventory(
             ident=rel_id, parent=source_id, path=f"/{parent_path}#relationship[{index}]",
             ordinal=index, kind="relationship", declared=relation.kind,
             detected=relation.kind, size=None, digest=None, visibility="metadata",
-            coverage="inspected" if eligible and relation.block_code is None else "opaque",
-            code=relation.block_code or (None if eligible else "DOCX_EXTRACTOR_PENDING"),
+            coverage="inspected" if relation.block_code is None else "opaque",
+            code=relation.block_code,
         )
         node["links"] = [{
             "target_id": target_id,
@@ -229,6 +231,16 @@ def _verified_inventory(
         if node["block_code"]:
             uninspected.append({"surface_id": rel_id, "code": node["block_code"]})
             codes.add(node["block_code"])
+    represented = {(entry["surface_id"], entry["code"]) for entry in uninspected}
+    for blocker in inspection.blockers:
+        surface_id = (id_by_path.get(blocker.part_path, "root")
+                      if blocker.part_path else
+                      "zip-comment" if blocker.code == "ZIP_COMMENT_UNREVIEWED" else
+                      "zip-layout" if blocker.code == "ZIP_LAYOUT_UNINSPECTED" else "root")
+        marker = (surface_id, blocker.code)
+        if marker not in represented:
+            uninspected.append({"surface_id": surface_id, "code": blocker.code})
+            represented.add(marker)
     # ZIP comments and extra fields must not disappear behind a successful
     # entry count. Strict eligibility already rejects all such fields.
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
@@ -264,30 +276,42 @@ def _classified(raw: bytes, source_name: str) -> tuple[DocxInspection, dict[str,
     texts: list[dict[str, Any]] = []
     spans: list[dict[str, Any]] = []
     findings: list[dict[str, Any]] = []
-    if inspection.eligible_for_text_export and inspection.text is not None:
-        main = next(n for n in manifest["nodes"] if n["structural_path"] == "/word/document.xml")
-        texts = [{"id": "main-text", "surface_id": main["id"], "text": inspection.text}]
-        for candidate in detect_findings(inspection.text, inspection.source_sha256):
+    surfaces = {node["structural_path"]: node for node in manifest["nodes"]
+                if node["kind"] == "zip_entry"}
+    for part in inspection.text_parts:
+        surface = surfaces.get("/" + part.path)
+        if surface is None:
+            codes = sorted(set(codes) | {"SPAN_UNMAPPABLE"})
+            uninspected.append({"surface_id": "root", "code": "SPAN_UNMAPPABLE"})
+            continue
+        text_id = f"text-{surface['id']}"
+        texts.append({"id": text_id, "surface_id": surface["id"], "text": part.text})
+        for candidate in detect_findings(part.text, inspection.source_sha256):
             try:
-                origins = inspection.map_span(candidate["start"], candidate["end"])
+                origins = part.map_span(candidate["start"], candidate["end"])
             except DocxInspectionError:
                 codes = sorted(set(codes) | {"SPAN_UNMAPPABLE"})
-                uninspected.append({"surface_id": main["id"], "code": "SPAN_UNMAPPABLE"})
+                uninspected.append({"surface_id": surface["id"], "code": "SPAN_UNMAPPABLE"})
                 continue
             span_id = f"span-{len(spans)}"
+            source_part = origins[0].part
+            finding_id = hashlib.sha256(
+                (f"{inspection.source_sha256}:{part.path}:{candidate['category']}:"
+                 f"{candidate['start']}:{candidate['end']}:{candidate['value']}").encode("utf-8")
+            ).hexdigest()[:24]
             spans.append({
-                "id": span_id, "surface_id": main["id"], "channel": "native_text",
-                "logical_text_id": "main-text", "start": candidate["start"],
+                "id": span_id, "surface_id": surface["id"], "channel": "native_text",
+                "logical_text_id": text_id, "start": candidate["start"],
                 "end": candidate["end"], "source_ranges": [{
-                    "node_path": f"/word/document.xml:#w:t[{segment.node_index}]",
+                    "node_path": f"/{segment.part}:#w:t[{segment.node_index}]",
                     "start": segment.node_start, "end": segment.node_end,
                 } for segment in origins],
-                "location": {"type": "docx_xml", "part": "/word/document.xml",
+                "location": {"type": "docx_xml", "part": "/" + source_part,
                              "node_indices": [segment.node_index for segment in origins]},
                 "normalization_version": "identity.v1",
             })
             findings.append({
-                "id": candidate["id"], "category": candidate["category"],
+                "id": finding_id, "category": candidate["category"],
                 "span_ids": [span_id], "confidence": candidate["confidence"],
                 "reason": candidate["reason"], "origin": "rules.v1",
                 "value": candidate["value"], "context": candidate["context"],
@@ -308,7 +332,7 @@ def _analyze(request: dict[str, Any]) -> dict[str, Any]:
         "v": V, "ok": True,
         "document": {
             "sha256": source_hash, "size": len(raw),
-            "profile": OUTPUT_PROFILE if eligible else PROFILE,
+            "profile": OUTPUT_PROFILE if inspection.text is not None else PROFILE,
             "coverage": "complete" if eligible else "incomplete",
             "export_allowed": eligible,
             "block_codes": codes, "manifest_digest": _digest(manifest),
@@ -318,11 +342,20 @@ def _analyze(request: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _replace(text: str, spans: list[dict[str, Any]], findings: list[dict[str, Any]],
-             choices: dict[str, str]) -> str:
+def _replace(
+    text: str, spans: list[dict[str, Any]], findings: list[dict[str, Any]],
+    choices: dict[str, str], part_offsets: dict[str, int],
+) -> str:
     by_id = {span["id"]: span for span in spans}
-    edits = sorted((by_id[f["span_ids"][0]]["start"], by_id[f["span_ids"][0]]["end"],
-                    choices[f["id"]]) for f in findings)
+    edits: list[tuple[int, int, str]] = []
+    for finding in findings:
+        span = by_id[finding["span_ids"][0]]
+        path = span["location"]["part"].lstrip("/")
+        if path not in part_offsets:
+            _fail("SPAN_UNMAPPABLE", "Не удалось точно определить место находки.")
+        edits.append((part_offsets[path] + span["start"],
+                      part_offsets[path] + span["end"], choices[finding["id"]]))
+    edits.sort()
     pieces: list[str] = []
     offset = 0
     for start, end, action in edits:
@@ -336,12 +369,32 @@ def _replace(text: str, spans: list[dict[str, Any]], findings: list[dict[str, An
 
 def _independent_expected_output(
     source_text: str, spans: list[dict[str, Any]], findings: list[dict[str, Any]],
-    choices: dict[str, str],
+    choices: dict[str, str], source_segments: tuple[TextSegment, ...],
+    source_texts: list[dict[str, Any]], manifest: dict[str, Any],
 ) -> str:
-    """Reconstruct reviewed edits with a reverse code-point replacement pass."""
+    """Rebuild part-local reviewed edits from the independently reopened DOCX map."""
     by_id = {span["id"]: span for span in spans}
-    if len(by_id) != len(spans) or set(choices) != {item["id"] for item in findings}:
+    text_by_id = {item["id"]: item for item in source_texts}
+    path_by_surface = {
+        node["id"]: node["structural_path"].lstrip("/")
+        for node in manifest["nodes"] if node["kind"] == "zip_entry"
+    }
+    if (len(by_id) != len(spans) or len(text_by_id) != len(source_texts) or
+            set(choices) != {item["id"] for item in findings}):
         _fail("VERIFY_FAILED", "Проверка карты текста не пройдена.")
+    joined_parts: list[str] = []
+    for index, item in enumerate(source_texts):
+        if (not isinstance(item.get("id"), str) or
+                not isinstance(item.get("surface_id"), str) or
+                not isinstance(item.get("text"), str) or
+                path_by_surface.get(item["surface_id"]) is None):
+            _fail("VERIFY_FAILED", "Проверка карты текста не пройдена.")
+        value = item["text"]
+        if index:
+            joined_parts.append("\n")
+        joined_parts.append(value)
+    if "".join(joined_parts) != source_text:
+        _fail("VERIFY_FAILED", "Проверка исходной карты текста не пройдена.")
     edits: list[tuple[int, int, str]] = []
     for finding in findings:
         span_ids = finding.get("span_ids")
@@ -350,9 +403,51 @@ def _independent_expected_output(
         span = by_id[span_ids[0]]
         start, end = span["start"], span["end"]
         action = choices[finding["id"]]
-        if type(start) is not int or type(end) is not int or not (0 <= start < end <= len(source_text)):
+        text_id = span.get("logical_text_id")
+        text_entry = text_by_id.get(text_id)
+        location = span.get("location")
+        source_ranges = span.get("source_ranges")
+        if (type(start) is not int or type(end) is not int or text_entry is None or
+                not (0 <= start < end <= len(text_entry["text"])) or
+                span.get("surface_id") != text_entry.get("surface_id") or
+                not isinstance(location, dict) or location.get("type") != "docx_xml" or
+                not isinstance(location.get("part"), str) or
+                path_by_surface.get(text_entry.get("surface_id")) != location.get("part", "").lstrip("/") or
+                not isinstance(source_ranges, list) or not source_ranges):
             _fail("VERIFY_FAILED", "Проверка карты текста не пройдена.")
-        edits.append((start, end, action))
+        part_path = location["part"].lstrip("/")
+        indices = location.get("node_indices")
+        if not isinstance(indices, list) or len(indices) != len(source_ranges):
+            _fail("VERIFY_FAILED", "Проверка карты текста не пройдена.")
+        global_start: int | None = None
+        global_end: int | None = None
+        covered = 0
+        for item, node_index in zip(source_ranges, indices):
+            if (not isinstance(item, dict) or type(node_index) is not int or
+                    item.get("node_path") != f"/{part_path}:#w:t[{node_index}]" or
+                    type(item.get("start")) is not int or type(item.get("end")) is not int or
+                    not (0 <= item["start"] < item["end"])):
+                _fail("VERIFY_FAILED", "Проверка карты текста не пройдена.")
+            matches = [segment for segment in source_segments
+                       if segment.part == part_path and segment.node_index == node_index]
+            if len(matches) != 1:
+                _fail("VERIFY_FAILED", "Проверка карты текста не пройдена.")
+            segment = matches[0]
+            if item["end"] > segment.node_end:
+                _fail("VERIFY_FAILED", "Проверка карты текста не пройдена.")
+            left = segment.logical_start + item["start"] - segment.node_start
+            right = segment.logical_start + item["end"] - segment.node_start
+            if global_end is not None and left != global_end:
+                _fail("VERIFY_FAILED", "Проверка карты текста не пройдена.")
+            if global_start is None:
+                global_start = left
+            global_end = right
+            covered += item["end"] - item["start"]
+        if (global_start is None or global_end is None or covered != end - start or
+                global_end - global_start != end - start or
+                source_text[global_start:global_end] != text_entry["text"][start:end]):
+            _fail("VERIFY_FAILED", "Проверка карты текста не пройдена.")
+        edits.append((global_start, global_end, action))
     ordered = sorted(edits)
     if any(ordered[index][0] < ordered[index - 1][1] for index in range(1, len(ordered))):
         _fail("VERIFY_FAILED", "Проверка карты текста не пройдена.")
@@ -380,7 +475,9 @@ def _check_parts(manifest: dict[str, Any]) -> list[dict[str, Any]]:
     for node in manifest["nodes"]:
         if node["id"] == "root":
             continue
-        if node["kind"] == "zip_entry" and node["structural_path"] == "/word/document.xml":
+        if node["kind"] == "zip_entry" and node["detected_type"] in (
+            "docx.body", "docx.header", "docx.footer", "docx.notes", "docx.comments",
+        ):
             checks.append({
                 "source_surface_id": node["id"], "disposition": "replaced_verified",
                 "output_surface_ids": ["out-txt"],
@@ -399,7 +496,7 @@ def _check_parts(manifest: dict[str, Any]) -> list[dict[str, Any]]:
 
 def _write_verified_txt(
     directory: Path, source_raw: bytes, source_hash: str, source_text: str,
-    source_segments: tuple[TextSegment, ...], result: str,
+    source_segments: tuple[TextSegment, ...], source_texts: list[dict[str, Any]], result: str,
     spans: list[dict[str, Any]], findings: list[dict[str, Any]], choices: dict[str, str],
     manifest: dict[str, Any],
 ) -> tuple[Path, str, int]:
@@ -425,7 +522,9 @@ def _write_verified_txt(
             raise V2Error("VERIFY_FAILED", "Проверка исходной карты текста не пройдена.") from exc
         if projected != source_text or projected_segments != source_segments:
             _fail("VERIFY_FAILED", "Проверка исходной карты текста не пройдена.")
-        expected = _independent_expected_output(projected, spans, findings, choices)
+        expected = _independent_expected_output(
+            projected, spans, findings, choices, projected_segments, source_texts, manifest,
+        )
         # A new UTF-8 parse is intentionally independent of the DOCX reader.
         checked = staged.read_bytes()
         decoded = checked.decode("utf-8", errors="strict")
@@ -497,10 +596,12 @@ def _export(request: dict[str, Any]) -> dict[str, Any]:
     target_dir = _absolute(request["output_dir"])
     if not target_dir.is_dir():
         _fail("INVALID_OUTPUT_DIR", "Папка результата недоступна.")
-    assert len(texts) == 1
-    replacement = _replace(inspection.text, spans, findings, choices)
+    replacement = _replace(
+        inspection.text, spans, findings, choices,
+        {part.path: part.logical_start for part in inspection.text_parts},
+    )
     target, digest, residual = _write_verified_txt(
-        target_dir, raw, source_hash, inspection.text, inspection.segments, replacement,
+        target_dir, raw, source_hash, inspection.text, inspection.segments, texts, replacement,
         spans, findings, choices, manifest,
     )
     check = {

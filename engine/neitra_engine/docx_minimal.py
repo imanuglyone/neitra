@@ -1,4 +1,4 @@
-"""Bounded in-memory DOCX structural inspection and minimal text extraction.
+"""Bounded in-memory DOCX structural inspection and supported Word text projection.
 
 The returned detail contains source paths, targets and potentially sensitive
 text. Keep it in a per-job memory scope; never log or serialize it by default.
@@ -26,6 +26,7 @@ MAX_PART = 8 * 1024 * 1024
 MAX_TOTAL = 32 * 1024 * 1024
 MAX_XML = 2 * 1024 * 1024
 MAX_XML_ELEMENTS = 100_000
+MAX_XML_DEPTH = 256
 MAX_ENTRIES = 2_000
 MAX_RELATIONSHIPS = 10_000
 MAX_RATIO = 200
@@ -70,9 +71,14 @@ def _reject_xml_features(raw: bytes) -> ET.Element:
         raise InventoryError("XML_DTD_UNSUPPORTED")
     try:
         root = ET.fromstring(raw)
-        for index, _ in enumerate(root.iter()):
-            if index >= MAX_XML_ELEMENTS:
+        stack = [(root, 1)]
+        count = 0
+        while stack:
+            node, depth = stack.pop()
+            count += 1
+            if count > MAX_XML_ELEMENTS or depth > MAX_XML_DEPTH:
                 raise InventoryError("XML_LIMIT_EXCEEDED")
+            stack.extend((child, depth + 1) for child in node)
         return root
     except ET.ParseError as exc:
         raise InventoryError("XML_MALFORMED") from exc
@@ -99,8 +105,10 @@ def _role(name: str) -> str:
         return "header"
     if re.fullmatch(r"word/footer\d+\.xml", name):
         return "footer"
-    if name == "word/comments.xml" or re.fullmatch(r"word/comments(?:Extended|Ids|Extensible)\.xml", name):
+    if name == "word/comments.xml":
         return "comments"
+    if re.fullmatch(r"word/comments(?:Extended|Ids|Extensible)\.xml", name):
+        return "ancillary_xml"
     if name in ("word/footnotes.xml", "word/endnotes.xml"):
         return "notes"
     if name in ("docProps/core.xml", "docProps/app.xml", "docProps/custom.xml"):
@@ -221,6 +229,32 @@ class TextSegment:
 
 
 @dataclass(frozen=True)
+class DocxTextPart:
+    path: str
+    text: str = field(repr=False)
+    logical_start: int
+    segments: tuple[TextSegment, ...]
+
+    def map_span(self, start: int, end: int) -> tuple[TextSegment, ...]:
+        if not (0 <= start < end <= len(self.text)):
+            raise DocxInspectionError("RANGE_INVALID")
+        mapped: list[TextSegment] = []
+        for segment in self.segments:
+            left = max(start, segment.logical_start)
+            right = min(end, segment.logical_end)
+            if left < right:
+                mapped.append(TextSegment(
+                    left, right, segment.node_index,
+                    segment.node_start + left - segment.logical_start,
+                    segment.node_start + right - segment.logical_start,
+                    segment.part,
+                ))
+        if sum(item.logical_end - item.logical_start for item in mapped) != end - start:
+            raise DocxInspectionError("RANGE_SYNTHETIC_GAP")
+        return tuple(mapped)
+
+
+@dataclass(frozen=True)
 class DocxInspection:
     source_sha256: str
     parts: tuple[DocxPart, ...]
@@ -228,6 +262,7 @@ class DocxInspection:
     blockers: tuple[DocxBlocker, ...]
     text: str | None = field(repr=False)
     segments: tuple[TextSegment, ...]
+    text_parts: tuple[DocxTextPart, ...]
     eligible_for_text_export: bool
 
     def map_span(self, start: int, end: int) -> tuple[TextSegment, ...]:
@@ -241,6 +276,7 @@ class DocxInspection:
                     left, right, segment.node_index,
                     segment.node_start + left - segment.logical_start,
                     segment.node_start + right - segment.logical_start,
+                    segment.part,
                 ))
         if sum(item.logical_end - item.logical_start for item in mapped) != end - start:
             raise DocxInspectionError("RANGE_SYNTHETIC_GAP")
@@ -286,7 +322,7 @@ def _zip_layout_block(raw: bytes, infos: list[zipfile.ZipInfo]) -> str | None:
                     # DOCX subset uses ordinary ZIP flags. Reject all bit flags
                     # so encryption, descriptors, patched headers, and obscure
                     # compression options cannot expand this profile silently.
-                    or flag != 0 or compressed == 0xffffffff
+                    or flag & ~(0x800 | 0x8) or compressed == 0xffffffff
                     or expanded == 0xffffffff or local_offset == 0xffffffff
                     or flag != info.flag_bits or method != info.compress_type
                     or crc != info.CRC or compressed != info.compress_size
@@ -294,7 +330,7 @@ def _zip_layout_block(raw: bytes, infos: list[zipfile.ZipInfo]) -> str | None:
                 return "ZIP_LAYOUT_UNINSPECTED"
             central_name = raw[cursor + 46:cursor + 46 + name_len]
             try:
-                decoded_name = info.filename.encode("ascii")
+                decoded_name = info.filename.encode("utf-8" if flag & 0x800 else "ascii")
             except UnicodeEncodeError:
                 return "ZIP_LAYOUT_UNINSPECTED"
             if b"\x00" in central_name or central_name != decoded_name:
@@ -315,8 +351,10 @@ def _zip_layout_block(raw: bytes, infos: list[zipfile.ZipInfo]) -> str | None:
             local_name_len, local_extra_len = struct.unpack_from("<HH", raw, local_offset + 26)
             data_start = local_offset + 30 + local_name_len + local_extra_len
             data_end = data_start + compressed
-            if (local_flag != flag or local_method != method or local_crc != crc
-                    or local_compressed != compressed or local_expanded != expanded
+            descriptor = bool(flag & 0x8)
+            if (local_flag != flag or local_method != method
+                    or (not descriptor and (local_crc != crc or local_compressed != compressed or local_expanded != expanded))
+                    or (descriptor and (local_crc not in (0, crc) or local_compressed not in (0, compressed) or local_expanded not in (0, expanded)))
                     or local_extra_len or local_name_len != name_len
                     or raw[local_offset + 30:local_offset + 30 + name_len] != central_name
                     or data_end > cd_offset):
@@ -340,7 +378,14 @@ def _zip_layout_block(raw: bytes, infos: list[zipfile.ZipInfo]) -> str | None:
                     return "ZIP_LAYOUT_UNINSPECTED"
             else:
                 return "ZIP_LAYOUT_UNINSPECTED"
-            local_ranges.append((local_offset, data_end))
+            record_end = data_end
+            if descriptor:
+                if raw[record_end:record_end + 4] == b"PK\x07\x08":
+                    record_end += 4
+                if record_end + 12 > cd_offset or struct.unpack_from("<III", raw, record_end) != (crc, compressed, expanded):
+                    return "ZIP_LAYOUT_UNINSPECTED"
+                record_end += 12
+            local_ranges.append((local_offset, record_end))
             cursor = end
         if cursor != cd_offset + cd_size:
             return "ZIP_LAYOUT_UNINSPECTED"
@@ -443,21 +488,171 @@ def _strict_minimal_text(raw_parts: dict[str, bytes]) -> tuple[str, tuple[TextSe
     return "".join(pieces), tuple(segments)
 
 
-def verify_minimal_text_projection(raw: bytes) -> tuple[str, tuple[TextSegment, ...]]:
-    """Re-open a DOCX and independently rebuild its text and source map.
+_TEXT_ROLES = frozenset(("body", "header", "footer", "notes", "comments"))
+_EXCLUDED_ROLES = frozenset(("properties", "ancillary_xml", "media_opaque"))
 
-    This traversal does not call ``_strict_minimal_text`` or reuse the
-    inspection's text/ranges. It validates the tiny package again, reads the
-    body XML from the supplied byte snapshot, then independently counts each
-    text node and paragraph separator.
+
+def _word_text_parts(raw_parts: dict[str, bytes]) -> tuple[DocxTextPart, ...]:
+    """Project each supported Word text surface independently."""
+    projected: list[DocxTextPart] = []
+    paths = sorted((p for p in raw_parts if _role(p) in _TEXT_ROLES),
+                   key=lambda p: (p != "word/document.xml", p))
+    for path in paths:
+        root = _reject_xml_features(raw_parts[path])
+        expected = {"body": "document", "header": "hdr", "footer": "ftr",
+                    "comments": "comments", "notes": path.rsplit("/", 1)[1][:-4]}[_role(path)]
+        if root.tag != f"{{{_W}}}{expected}":
+            raise DocxInspectionError("DOCUMENT_GRAMMAR_UNSUPPORTED")
+        if any(e.tag in {f"{{{_W}}}{n}" for n in (
+            "ins", "del", "moveFrom", "moveTo", "delText", "altChunk", "object", "subDoc",
+        )} for e in root.iter()):
+            raise DocxInspectionError("DOCUMENT_GRAMMAR_UNSUPPORTED")
+        pieces: list[str] = []
+        segments: list[TextSegment] = []
+        cursor = 0
+        node_index = 0
+        paragraph_count = 0
+
+        def visit(node: ET.Element) -> None:
+            nonlocal cursor, node_index, paragraph_count
+            if node.tag == f"{{{_W}}}p":
+                if paragraph_count:
+                    pieces.append("\n")
+                    cursor += 1
+                paragraph_count += 1
+            if node.tag == f"{{{_W}}}t":
+                value = node.text or ""
+                if (list(node) or node.attrib not in ({}, {_XML_SPACE: "preserve"}) or
+                        any(ord(c) < 32 and c not in "\t\n" for c in value)):
+                    raise DocxInspectionError("TEXT_CONTROL_UNSUPPORTED")
+                if value:
+                    pieces.append(value)
+                    segments.append(TextSegment(cursor, cursor + len(value), node_index, 0, len(value), path))
+                    cursor += len(value)
+                node_index += 1
+            elif node.tag in (f"{{{_W}}}tab",):
+                pieces.append("\t")
+                cursor += 1
+            elif node.tag in (f"{{{_W}}}br", f"{{{_W}}}cr"):
+                pieces.append("\n")
+                cursor += 1
+            else:
+                for child in node:
+                    visit(child)
+
+        visit(root)
+        projected.append(DocxTextPart(path, "".join(pieces), 0, tuple(segments)))
+    return tuple(projected)
+
+
+def _combine_text_parts(
+    parts: tuple[DocxTextPart, ...],
+) -> tuple[str, tuple[TextSegment, ...], tuple[DocxTextPart, ...]]:
+    """Join surfaces for the plain-text output while retaining part-local maps."""
+    pieces: list[str] = []
+    segments: list[TextSegment] = []
+    combined_parts: list[DocxTextPart] = []
+    cursor = 0
+    for index, part in enumerate(parts):
+        if index:
+            pieces.append("\n")
+            cursor += 1
+        start = cursor
+        pieces.append(part.text)
+        for segment in part.segments:
+            segments.append(TextSegment(
+                segment.logical_start + start, segment.logical_end + start,
+                segment.node_index, segment.node_start, segment.node_end, segment.part,
+            ))
+        combined_parts.append(DocxTextPart(part.path, part.text, start, part.segments))
+        cursor += len(part.text)
+    return "".join(pieces), tuple(segments), tuple(combined_parts)
+
+
+def _word_text(raw_parts: dict[str, bytes]) -> tuple[str, tuple[TextSegment, ...]]:
+    """Text-only projection: formatting/metadata/media never enter this stream."""
+    text, segments, _ = _combine_text_parts(_word_text_parts(raw_parts))
+    return text, segments
+
+
+def _verify_word_text(raw_parts: dict[str, bytes]) -> tuple[str, tuple[TextSegment, ...]]:
+    """Independent event traversal; does not reuse the extractor or its ranges."""
+    output_parts: list[tuple[str, str, tuple[TextSegment, ...]]] = []
+    paths = sorted((p for p in raw_parts if _role(p) in _TEXT_ROLES),
+                   key=lambda p: (p != "word/document.xml", p))
+    for path in paths:
+        _reject_xml_features(raw_parts[path])
+        part_output: list[str] = []
+        part_ranges: list[TextSegment] = []
+        position = 0
+        node_index = 0
+        paragraphs = 0
+        for event, node in ET.iterparse(BytesIO(raw_parts[path]), events=("start", "end")):
+            if event == "start" and node.tag == f"{{{_W}}}p":
+                if paragraphs:
+                    part_output.append("\n")
+                    position += 1
+                paragraphs += 1
+            if event != "end":
+                continue
+            if node.tag == f"{{{_W}}}t":
+                value = node.text or ""
+                if value:
+                    part_ranges.append(TextSegment(
+                        position, position + len(value), node_index, 0, len(value), path,
+                    ))
+                    part_output.append(value)
+                    position += len(value)
+                node_index += 1
+            elif node.tag == f"{{{_W}}}tab":
+                part_output.append("\t")
+                position += 1
+            elif node.tag in (f"{{{_W}}}br", f"{{{_W}}}cr"):
+                part_output.append("\n")
+                position += 1
+        value = "".join(part_output)
+        output_parts.append((path, value, tuple(part_ranges)))
+    output = ""
+    shifted: list[TextSegment] = []
+    cursor = 0
+    for index, (path, value, part_ranges) in enumerate(output_parts):
+        if index:
+            output += "\n"
+            cursor += 1
+        shifted.extend(TextSegment(
+            segment.logical_start + cursor, segment.logical_end + cursor,
+            segment.node_index, segment.node_start, segment.node_end, segment.part,
+        ) for segment in part_ranges)
+        output += value
+        cursor += len(value)
+    return output, tuple(shifted)
+
+
+def verify_minimal_text_projection(raw: bytes) -> tuple[str, tuple[TextSegment, ...]]:
+    """Reopen a DOCX and independently rebuild the supported text projection.
+
+    This traversal does not reuse the inspection's text or ranges. It
+    independently counts text nodes and paragraph separators in each supported
+    part. The strict three-part grammar remains an optimization for the minimal
+    fixture; expanded documents use the general Word-part event traversal.
     """
     try:
         with zipfile.ZipFile(BytesIO(raw)) as archive:
             infos = archive.infolist()
             names = [item.filename for item in infos]
-            if len(names) != 3 or len(set(names)) != 3 or set(names) != _MINIMAL_PARTS:
-                raise DocxInspectionError("PART_SET_UNSUPPORTED")
+            if _zip_layout_block(raw, infos):
+                raise DocxInspectionError("ZIP_LAYOUT_UNINSPECTED")
+            if len(names) != len(set(names)):
+                raise DocxInspectionError("ZIP_DUPLICATE_NAME")
             raw_parts = {item.filename: _read_bounded(archive, item) for item in infos}
+
+        if set(raw_parts) != _MINIMAL_PARTS:
+            return _verify_word_text(raw_parts)
+        # Standard Word grammar is wider than the original tiny fixture.
+        try:
+            _strict_minimal_text(raw_parts)
+        except DocxInspectionError:
+            return _verify_word_text(raw_parts)
 
         types = _strict_xml(raw_parts["[Content_Types].xml"])
         expected_types = {
@@ -550,7 +745,7 @@ def verify_minimal_text_projection(raw: bytes) -> tuple[str, tuple[TextSegment, 
 
 
 def inspect_docx(raw: bytes) -> DocxInspection:
-    """Inventory every ZIP entry/OPC relation, then extract only strict minimal text.
+    """Inventory every ZIP entry and OPC relationship, then project supported Word text parts.
 
     `eligible_for_text_export` is a decision input. It never means an output
     exists, was reopened, or was checked for residual sensitive content.
@@ -616,7 +811,7 @@ def inspect_docx(raw: bytes) -> DocxInspection:
                     if path not in raw_parts:
                         raw_parts[path] = content
                 role = _role(path)
-                if role in ("unknown", "embedded_opaque", "media_opaque", "custom_xml_opaque", "signature_opaque"):
+                if role in ("unknown", "embedded_opaque", "custom_xml_opaque", "signature_opaque"):
                     part_block = part_block or "PART_" + role.upper()
                 parts.append(DocxPart(path, ordinal, role, info.file_size,
                                       hashlib.sha256(content).hexdigest() if content is not None else None,
@@ -683,7 +878,8 @@ def inspect_docx(raw: bytes) -> DocxInspection:
                 external_target: str | None = None
                 if mode == "External":
                     external_target = target
-                    rel_block = "REL_EXTERNAL"
+                    if kind not in ("hyperlink", "image"):
+                        rel_block = "REL_EXTERNAL"
                 else:
                     try:
                         target_path = _resolve(source, target)
@@ -695,7 +891,7 @@ def inspect_docx(raw: bytes) -> DocxInspection:
                         graph.setdefault(source, set()).add(target_path)
                 if kind == "unknown":
                     rel_block = rel_block or "REL_TYPE_UNKNOWN"
-                if kind in ("customXml", "customXmlProps", "oleObject", "package", "hyperlink"):
+                if kind in ("customXml", "customXmlProps", "oleObject", "package"):
                     rel_block = rel_block or "REL_OPAQUE_OR_ACTIVE"
                 relations.append(DocxRelationship(source, target_path, external_target, kind, rel_block))
                 if rel_block:
@@ -710,30 +906,35 @@ def inspect_docx(raw: bytes) -> DocxInspection:
                     reachable.add(target)
                     queue.append(target)
         for part in parts:
-            if part.role not in ("content_types", "relationships") and part.path not in reachable:
+            if part.role not in ("content_types", "relationships") and part.role not in _EXCLUDED_ROLES and part.path not in reachable:
                 block("PART_UNREACHABLE", part.path)
 
         text: str | None = None
         segments: tuple[TextSegment, ...] = ()
-        if not blockers:
-            if set(raw_parts) != _MINIMAL_PARTS or len(parts) != 3:
-                block("PART_SET_UNSUPPORTED")
-            else:
+        text_parts: tuple[DocxTextPart, ...] = ()
+        try:
+            if set(raw_parts) == _MINIMAL_PARTS and len(parts) == 3:
                 try:
                     text, segments = _strict_minimal_text(raw_parts)
-                except DocxInspectionError as exc:
-                    block(exc.code, "word/document.xml")
-        if text is not None and not blockers:
+                    _, _, text_parts = _combine_text_parts((DocxTextPart(
+                        "word/document.xml", text, 0, segments,
+                    ),))
+                except DocxInspectionError:
+                    text, segments, text_parts = _combine_text_parts(_word_text_parts(raw_parts))
+            else:
+                text, segments, text_parts = _combine_text_parts(_word_text_parts(raw_parts))
+        except (DocxInspectionError, InventoryError) as exc:
+            block(exc.code, "word/document.xml")
+        if text is not None:
             parts = [DocxPart(p.path, p.ordinal, p.role, p.size, p.sha256,
-                              "strict_text" if p.role == "body" else "structural", p.block_code)
+                              ("strict_text" if p.role in _TEXT_ROLES else
+                               "excluded_by_policy" if p.role in _EXCLUDED_ROLES else "structural"), p.block_code)
                      for p in parts]
-        else:
-            text = None
-            segments = ()
         return DocxInspection(
             source_sha256=hashlib.sha256(raw).hexdigest(), parts=tuple(parts),
             relationships=tuple(relations), blockers=tuple(blockers),
-            text=text, segments=segments, eligible_for_text_export=not blockers and text is not None,
+            text=text, segments=segments, text_parts=text_parts,
+            eligible_for_text_export=not blockers and text is not None,
         )
     except (OSError, ValueError, EOFError, zipfile.BadZipFile, zipfile.LargeZipFile) as exc:
         raise DocxInspectionError("ZIP_READ_FAILED") from exc

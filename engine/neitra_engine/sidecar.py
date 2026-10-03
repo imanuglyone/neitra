@@ -9,6 +9,7 @@ from typing import Any
 
 from .core import handle
 from .v2 import handle_v2
+from .structured import handle_structured
 
 MAX_REQUEST_FRAME = 16 * 1024 * 1024
 MAX_RESPONSE_FRAME = 8 * 1024 * 1024
@@ -38,6 +39,8 @@ def _error(code: str, version: int = 1) -> dict[str, Any]:
 
 
 def dispatch(request: Any) -> dict[str, Any]:
+    if isinstance(request, dict) and type(request.get("v")) is int and request["v"] == 3:
+        return handle_structured(request)
     if isinstance(request, dict) and type(request.get("v")) is int and request["v"] == 2:
         return handle_v2(request)
     return handle(request)
