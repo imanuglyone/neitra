@@ -572,7 +572,10 @@ export default function App() {
       onDrop={event => { if (!desktop) { event.preventDefault(); setDragging(false); addBrowserFiles(event.dataTransfer.files) } }}>
       <input ref={input} type="file" accept=".txt,text/plain" multiple hidden onChange={event => { if (event.target.files) addBrowserFiles(event.target.files); event.target.value = '' }} />
       <aside className="sidebar">
-        <div className="brand"><img className="brand-logo" src="./neitra-logo.svg" alt="Нейтра — обезличивание данных" /><img className="brand-mark" src="/neitra-mark.svg" alt="Нейтра" /></div>
+        <div className="brand">
+          <img className="brand-mark" src="/neitra-mark.svg" alt="" aria-hidden="true" />
+          <span className="brand-wordmark"><strong>Нейтра</strong><small>ОБЕЗЛИЧИВАНИЕ ДАННЫХ</small></span>
+        </div>
         <div className="nav-group-label">РАБОЧЕЕ ПРОСТРАНСТВО</div>
         <nav aria-label="Основная навигация" className="navigation">
           <button className={page === 'work' ? 'nav-item active' : 'nav-item'} onClick={() => setPage('work')}><FileText size={18} /> Обработка <ChevronRight className="nav-chevron" size={15} /></button>
@@ -582,7 +585,7 @@ export default function App() {
         </nav>
         <div className="sidebar-spacer" />
         <div className="sidebar-note"><span className="note-icon"><LockKeyhole size={17} /></span><strong>Локальная обработка</strong><p>TXT, DOCX, XML, CSV и JSON обрабатываются на этом устройстве.</p></div>
-        <div className="sidebar-bottom"><span>Версия интерфейса 0.1</span><span className="sidebar-dot" /> <span>{desktop ? 'Настольная версия' : 'Демо интерфейса'}</span></div>
+        <div className="sidebar-bottom"><span>Версия интерфейса 0.1.1</span><span className="sidebar-dot" /> <span>{desktop ? 'Настольная версия' : 'Демо интерфейса'}</span></div>
       </aside>
 
       <main className="workspace">
@@ -598,6 +601,7 @@ export default function App() {
 
           {items.length === 0 ? <div className="empty-stage">
             <div className={`drop-area ${dragging ? 'drop-active' : ''}`}>
+              <img className="prism-art" src="/neitra-prism.svg" alt="" aria-hidden="true" />
               <div className="drop-icon"><UploadCloud size={31} strokeWidth={1.8} /></div>
               <h2>Начните с документа</h2><p>{desktop ? 'Выберите TXT, DOCX, XML, CSV или JSON.' : 'Перетащите TXT-файл сюда или выберите его на компьютере.'}</p>
               <button className="button-primary" onClick={addFiles}><FolderOpen size={18} /> Выбрать файлы</button>

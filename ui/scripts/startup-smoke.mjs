@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
 import { createElement } from 'react'
 import { renderToString } from 'react-dom/server'
 import { createServer } from 'vite'
 
 const server = await createServer({
   configFile: 'vite.config.ts',
+  optimizeDeps: { noDiscovery: true, include: [] },
   server: { middlewareMode: true, watch: null },
   appType: 'custom',
 })
@@ -14,10 +16,19 @@ try {
     hideUnreviewedFindings, structuredView,
   } = await server.ssrLoadModule('/src/App.tsx')
   const html = renderToString(createElement(App))
+  const styles = await readFile(new URL('../src/styles.css', import.meta.url), 'utf8')
   assert.match(html, /Обезличивание файлов/)
   assert.match(html, /Находки появятся здесь/)
   assert.match(html, /Добавить файлы/)
-  assert.match(html, /src="\.\/neitra-logo\.svg"/)
+  assert.match(html, /src="\/neitra-mark\.svg"/)
+  assert.match(html, /src="\/neitra-prism\.svg" alt="" aria-hidden="true"/)
+  assert.match(html, /Версия интерфейса 0\.1\.1/)
+  assert.match(html, /aria-label="Включить тёмную тему"/)
+  assert.match(styles, /:root\[data-theme='dark'\] \.drop-area/)
+  assert.match(styles, /--glass: rgba\(34, 30, 49, \.84\)/)
+  assert.match(styles, /@media \(max-width: 1100px\)/)
+  assert.match(styles, /@media \(max-width: 900px\)/)
+  assert.match(styles, /prefers-reduced-motion: reduce/)
   assert.doesNotMatch(html, /Не удалось запустить интерфейс/)
   const result = {
     v: 3, ok: true,
