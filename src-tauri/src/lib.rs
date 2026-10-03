@@ -120,18 +120,6 @@ fn selected_path(path: &str, state: &BridgeState) -> Result<PathBuf, &'static st
     Ok(real)
 }
 
-fn selected_path(path: &str, state: &BridgeState) -> Result<PathBuf, &'static str> {
-    let real = canonical_file(Path::new(path))?;
-    let selected = state
-        .selected_files
-        .lock()
-        .map_err(|_| "Список выбранных файлов недоступен.")?;
-    if !selected.contains(&real) {
-        return Err("Выберите этот файл через диалог приложения.");
-    }
-    Ok(real)
-}
-
 fn read_docx_snapshot(path: &Path) -> Result<Vec<u8>, &'static str> {
     let file = File::open(path).map_err(|_| "READ_FAILED")?;
     let metadata = file.metadata().map_err(|_| "READ_FAILED")?;
