@@ -1426,7 +1426,7 @@ mod tests {
     use sha2::{Digest, Sha256};
     use std::{
         fs,
-        path::PathBuf,
+        path::{Path, PathBuf},
         sync::atomic::{AtomicU64, Ordering},
         time::{SystemTime, UNIX_EPOCH},
     };
