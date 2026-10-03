@@ -262,42 +262,170 @@ function Get-NeitraShortcutIconPath([string]$iconLocation) {
     return [IO.Path]::GetFullPath($iconPath)
 }
 
+function Get-NeitraLinkInfoString([byte[]]$bytes, [int]$linkInfoStart, [int]$linkInfoEnd, [uint32]$relativeOffset, [bool]$unicode, [Text.Encoding]$ansiEncoding) {
+    if ($relativeOffset -eq 0) {
+        return ''
+    }
+    $offset = $linkInfoStart + [int]$relativeOffset
+    if ($offset -lt $linkInfoStart -or $offset -ge $linkInfoEnd) {
+        throw "Shell Link LinkInfo string offset $relativeOffset is outside LinkInfo."
+    }
+
+    $end = $offset
+    if ($unicode) {
+        while ($end + 1 -lt $linkInfoEnd -and ($bytes[$end] -ne 0 -or $bytes[$end + 1] -ne 0)) {
+            $end += 2
+        }
+        if ($end + 1 -ge $linkInfoEnd) {
+            throw 'Shell Link LinkInfo Unicode string is not terminated within LinkInfo.'
+        }
+        return [Text.Encoding]::Unicode.GetString($bytes, $offset, $end - $offset)
+    }
+
+    while ($end -lt $linkInfoEnd -and $bytes[$end] -ne 0) {
+        $end++
+    }
+    if ($end -ge $linkInfoEnd) {
+        throw 'Shell Link LinkInfo ANSI string is not terminated within LinkInfo.'
+    }
+    return $ansiEncoding.GetString($bytes, $offset, $end - $offset)
+}
+
 function Assert-NeitraShortcutIcon([string]$shortcutPath, [string]$expectedIconPath) {
-    $shell = $null
-    $link = $null
-    try {
-        $shell = New-Object -ComObject WScript.Shell
-        $link = $shell.CreateShortcut($shortcutPath)
-        $actualIconPath = Get-NeitraShortcutIconPath ([string]$link.IconLocation)
-        if (-not [string]::Equals(
-            $actualIconPath,
-            [IO.Path]::GetFullPath($expectedIconPath),
-            [StringComparison]::OrdinalIgnoreCase
-        )) {
-            throw "Shortcut $shortcutPath points to icon '$actualIconPath' instead of '$expectedIconPath'."
-        }
-    } finally {
-        if ($link -and [Runtime.InteropServices.Marshal]::IsComObject($link)) {
-            [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($link)
-        }
-        if ($shell -and [Runtime.InteropServices.Marshal]::IsComObject($shell)) {
-            [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell)
-        }
+    $metadata = Get-NeitraShortcutMetadata $shortcutPath
+    if (-not $metadata.HasIconLocation -or [string]::IsNullOrWhiteSpace($metadata.IconLocation)) {
+        throw "Shell Link bytes for $shortcutPath do not contain an explicit icon path (Flags=$($metadata.LinkFlags), IconLocation='$($metadata.IconLocation)', IconIndex=$($metadata.IconIndex))."
+    }
+    if ($metadata.IconIndex -ne 0) {
+        throw "Shell Link bytes for $shortcutPath select icon index $($metadata.IconIndex), expected 0."
+    }
+    $actualIconPath = Get-NeitraShortcutIconPath ("$($metadata.IconLocation),$($metadata.IconIndex)")
+    if (-not [string]::Equals(
+        $actualIconPath,
+        [IO.Path]::GetFullPath($expectedIconPath),
+        [StringComparison]::OrdinalIgnoreCase
+    )) {
+        throw "Shell Link bytes for $shortcutPath point to icon '$actualIconPath' instead of '$expectedIconPath' (Flags=$($metadata.LinkFlags), IconIndex=$($metadata.IconIndex))."
     }
 }
 
 function Get-NeitraShortcutMetadata([string]$shortcutPath) {
+    $bytes = [IO.File]::ReadAllBytes($shortcutPath)
+    if ($bytes.Length -lt 76 -or [BitConverter]::ToUInt32($bytes, 0) -ne 76) {
+        throw "Shortcut $shortcutPath does not have a valid Shell Link header."
+    }
+
+    $flags = [BitConverter]::ToUInt32($bytes, 20)
+    $cursor = 76
+    if ($flags -band 0x00000001) {
+        if ($cursor + 2 -gt $bytes.Length) { throw "Shortcut $shortcutPath has a truncated IDList size." }
+        $idListSize = [BitConverter]::ToUInt16($bytes, $cursor)
+        $cursor += 2 + $idListSize
+        if ($cursor -gt $bytes.Length) { throw "Shortcut $shortcutPath has a truncated IDList." }
+    }
+
+    $targetPath = ''
+    if ($flags -band 0x00000002) {
+        if ($cursor + 4 -gt $bytes.Length) { throw "Shortcut $shortcutPath has a truncated LinkInfo header." }
+        $linkInfoStart = $cursor
+        $linkInfoSize = [int][BitConverter]::ToUInt32($bytes, $linkInfoStart)
+        $linkInfoEnd = $linkInfoStart + $linkInfoSize
+        if ($linkInfoSize -lt 28 -or $linkInfoEnd -gt $bytes.Length) {
+            throw "Shortcut $shortcutPath has an invalid LinkInfo size ($linkInfoSize)."
+        }
+        $linkInfoHeaderSize = [int][BitConverter]::ToUInt32($bytes, $linkInfoStart + 4)
+        if ($linkInfoHeaderSize -lt 28 -or $linkInfoHeaderSize -gt $linkInfoSize) {
+            throw "Shortcut $shortcutPath has an invalid LinkInfo header size ($linkInfoHeaderSize)."
+        }
+        $linkInfoFlags = [BitConverter]::ToUInt32($bytes, $linkInfoStart + 8)
+        $localBasePathOffset = [BitConverter]::ToUInt32($bytes, $linkInfoStart + 16)
+        $commonSuffixOffset = [BitConverter]::ToUInt32($bytes, $linkInfoStart + 24)
+        $localBasePathUnicodeOffset = [uint32]0
+        $commonSuffixUnicodeOffset = [uint32]0
+        if ($linkInfoHeaderSize -ge 36) {
+            $localBasePathUnicodeOffset = [BitConverter]::ToUInt32($bytes, $linkInfoStart + 28)
+            $commonSuffixUnicodeOffset = [BitConverter]::ToUInt32($bytes, $linkInfoStart + 32)
+        }
+        $ansiEncoding = [Text.Encoding]::GetEncoding([Globalization.CultureInfo]::CurrentCulture.TextInfo.ANSICodePage)
+        $localBasePath = ''
+        $commonSuffix = ''
+        if ($linkInfoFlags -band 0x00000001) {
+            if ($localBasePathUnicodeOffset -ne 0) {
+                $localBasePath = Get-NeitraLinkInfoString $bytes $linkInfoStart $linkInfoEnd $localBasePathUnicodeOffset $true $ansiEncoding
+            } else {
+                $localBasePath = Get-NeitraLinkInfoString $bytes $linkInfoStart $linkInfoEnd $localBasePathOffset $false $ansiEncoding
+            }
+            if ($commonSuffixUnicodeOffset -ne 0) {
+                $commonSuffix = Get-NeitraLinkInfoString $bytes $linkInfoStart $linkInfoEnd $commonSuffixUnicodeOffset $true $ansiEncoding
+            } else {
+                $commonSuffix = Get-NeitraLinkInfoString $bytes $linkInfoStart $linkInfoEnd $commonSuffixOffset $false $ansiEncoding
+            }
+            $targetPath = "$localBasePath$commonSuffix"
+        }
+        $cursor = $linkInfoEnd
+    }
+
+    $strings = @{
+        Description = ''
+        RelativePath = ''
+        WorkingDirectory = ''
+        Arguments = ''
+        IconLocation = ''
+    }
+    $unicodeStrings = [bool]($flags -band 0x00000080)
+    foreach ($field in @(
+        @{ Flag = 0x00000004; Name = 'Description' },
+        @{ Flag = 0x00000008; Name = 'RelativePath' },
+        @{ Flag = 0x00000010; Name = 'WorkingDirectory' },
+        @{ Flag = 0x00000020; Name = 'Arguments' },
+        @{ Flag = 0x00000040; Name = 'IconLocation' }
+    )) {
+        if ($flags -band $field.Flag) {
+            if ($cursor + 2 -gt $bytes.Length) { throw "Shortcut $shortcutPath has truncated $($field.Name) StringData." }
+            $characterCount = [int][BitConverter]::ToUInt16($bytes, $cursor)
+            $cursor += 2
+            $byteCount = $characterCount * $(if ($unicodeStrings) { 2 } else { 1 })
+            if ($cursor + $byteCount -gt $bytes.Length) { throw "Shortcut $shortcutPath has truncated $($field.Name) text." }
+            if ($unicodeStrings) {
+                $strings[$field.Name] = [Text.Encoding]::Unicode.GetString($bytes, $cursor, $byteCount)
+            } else {
+                $strings[$field.Name] = [Text.Encoding]::GetEncoding([Globalization.CultureInfo]::CurrentCulture.TextInfo.ANSICodePage).GetString($bytes, $cursor, $byteCount)
+            }
+            $cursor += $byteCount
+        }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($targetPath)) {
+        $targetPath = $strings.RelativePath
+    }
+    return [pscustomobject]@{
+        TargetPath = [string]$targetPath
+        Arguments = [string]$strings.Arguments
+        WorkingDirectory = [string]$strings.WorkingDirectory
+        Description = [string]$strings.Description
+        HasIconLocation = [bool]($flags -band 0x00000040)
+        IconLocation = [string]$strings.IconLocation
+        IconIndex = [BitConverter]::ToInt32($bytes, 56)
+        LinkFlags = ('0x{0:X8}' -f $flags)
+    }
+}
+
+function Test-NeitraShortcutParser {
+    $testPath = Join-Path ([IO.Path]::GetTempPath()) ("NeitraLinkParserSmoke-" + [Guid]::NewGuid().ToString('N') + '.lnk')
+    $targetPath = Join-Path $env:SystemRoot 'System32\notepad.exe'
+    $targetDir = Split-Path -Parent $targetPath
+    $iconPath = Join-Path $env:SystemRoot 'System32\shell32.dll'
     $shell = $null
     $link = $null
     try {
         $shell = New-Object -ComObject WScript.Shell
-        $link = $shell.CreateShortcut($shortcutPath)
-        return [pscustomobject]@{
-            TargetPath = [string]$link.TargetPath
-            Arguments = [string]$link.Arguments
-            WorkingDirectory = [string]$link.WorkingDirectory
-            Description = [string]$link.Description
-        }
+        $link = $shell.CreateShortcut($testPath)
+        $link.TargetPath = $targetPath
+        $link.Arguments = '/NeitraParserSmoke'
+        $link.WorkingDirectory = $targetDir
+        $link.Description = 'Neitra Shell Link parser smoke test'
+        $link.IconLocation = "$iconPath,0"
+        $link.Save()
     } finally {
         if ($link -and [Runtime.InteropServices.Marshal]::IsComObject($link)) {
             [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($link)
@@ -306,6 +434,27 @@ function Get-NeitraShortcutMetadata([string]$shortcutPath) {
             [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell)
         }
     }
+
+    try {
+        $metadata = Get-NeitraShortcutMetadata $testPath
+        foreach ($property in @('TargetPath', 'Arguments', 'WorkingDirectory', 'Description', 'IconLocation', 'IconIndex')) {
+            if ($property -eq 'IconIndex') {
+                if ($metadata.$property -ne 0) { throw "Synthetic Shell Link parser returned $property=$($metadata.$property), expected 0." }
+            } elseif (-not [string]::Equals([string]$metadata.$property, [string]$(switch ($property) {
+                'TargetPath' { $targetPath }
+                'Arguments' { '/NeitraParserSmoke' }
+                'WorkingDirectory' { $targetDir }
+                'Description' { 'Neitra Shell Link parser smoke test' }
+                'IconLocation' { $iconPath }
+            }), [StringComparison]::OrdinalIgnoreCase)) {
+                throw "Synthetic Shell Link parser returned $property='$($metadata.$property)' unexpectedly."
+            }
+        }
+        if (-not $metadata.HasIconLocation) { throw 'Synthetic Shell Link parser did not see HasIconLocation.' }
+    } finally {
+        Remove-Item -LiteralPath $testPath -Force -ErrorAction SilentlyContinue
+    }
+    Write-Host 'Synthetic Shell Link binary parser verified.'
 }
 
 function Invoke-NeitraShortcut([System.IO.FileInfo]$shortcut, [string]$mainExe, [string]$installDir, [string]$expectedIconPath) {
@@ -321,8 +470,10 @@ function Invoke-NeitraShortcut([System.IO.FileInfo]$shortcut, [string]$mainExe, 
         $description = [string]$link.Description
         $iconLocation = [string]$link.IconLocation
         $item = Get-Item -LiteralPath $shortcut.FullName
+        $rawMetadata = Get-NeitraShortcutMetadata $shortcut.FullName
         Write-Host "Shortcut: $($shortcut.FullName)"
         Write-Host "  TargetPath='$target'; Arguments='$arguments'; WorkingDirectory='$workingDirectory'; Description='$description'; IconLocation='$iconLocation'"
+        Write-Host "  ShellLink bytes: Flags=$($rawMetadata.LinkFlags); TargetPath='$($rawMetadata.TargetPath)'; Arguments='$($rawMetadata.Arguments)'; WorkingDirectory='$($rawMetadata.WorkingDirectory)'; Description='$($rawMetadata.Description)'; HasIconLocation=$($rawMetadata.HasIconLocation); IconLocation='$($rawMetadata.IconLocation)'; IconIndex=$($rawMetadata.IconIndex)"
         Write-Host "  Length=$($item.Length); LastWriteTimeUtc=$($item.LastWriteTimeUtc.ToString('o'))"
         Assert-NeitraShortcutIcon $shortcut.FullName $expectedIconPath
         if (-not [string]::IsNullOrWhiteSpace($target) -and
@@ -368,6 +519,8 @@ function Assert-NeitraShortcutIcons([string]$installDir) {
         Assert-NeitraShortcutIcon $shortcut.FullName $expectedIconPath
     }
 }
+
+Test-NeitraShortcutParser
 
 if (@(Get-NeitraInstallEntries).Count -ne 0) {
     throw 'The CI runner already has this application version installed.'
