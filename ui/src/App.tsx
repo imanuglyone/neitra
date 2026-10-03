@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import {
   AlertCircle, ArrowLeft, ArrowRight, Check, CheckCircle2, ChevronDown, ChevronRight,
   CircleHelp, Clock3, FileCheck2, FilePlus2, FileText, FolderOpen, Info, ListFilter,
-  LockKeyhole, Moon, Plus, Search, Settings2, ShieldCheck, Sun, Trash2, UploadCloud, X,
+  LockKeyhole, Moon, Plus, Search, Settings2, ShieldCheck, Sun, Trash2, X,
 } from 'lucide-react'
 import { categoryNames, type AnalyzeResult, type AnalyzeV2, type AnalyzeStructured, type Decision, type FileEntry, type Finding } from './types'
 import { chooseFiles, chooseOutputDirectory, confirmDocxLoss, demoAnalyze, desktop, engineRequest, readPreview, readVerifiedOutput } from './transport'
@@ -567,7 +567,7 @@ export default function App() {
   }
 
   return (
-    <div className={`app-shell ${page !== 'work' ? 'app-shell-secondary' : ''}`} onDragOver={event => { if (!desktop) { event.preventDefault(); setDragging(true) } }}
+    <div className={`app-shell${page !== 'work' ? ' app-shell-secondary' : ''}${page === 'work' && !active ? ' app-shell-empty' : ''}`} onDragOver={event => { if (!desktop) { event.preventDefault(); setDragging(true) } }}
       onDragLeave={event => { if (!desktop && !event.currentTarget.contains(event.relatedTarget as Node)) setDragging(false) }}
       onDrop={event => { if (!desktop) { event.preventDefault(); setDragging(false); addBrowserFiles(event.dataTransfer.files) } }}>
       <input ref={input} type="file" accept=".txt,text/plain" multiple hidden onChange={event => { if (event.target.files) addBrowserFiles(event.target.files); event.target.value = '' }} />
@@ -585,30 +585,46 @@ export default function App() {
         </nav>
         <div className="sidebar-spacer" />
         <div className="sidebar-note"><span className="note-icon"><LockKeyhole size={17} /></span><strong>Локальная обработка</strong><p>TXT, DOCX, XML, CSV и JSON обрабатываются на этом устройстве.</p></div>
-        <div className="sidebar-bottom"><span>Версия интерфейса 0.1.1</span><span className="sidebar-dot" /> <span>{desktop ? 'Настольная версия' : 'Демо интерфейса'}</span></div>
+        <div className="sidebar-bottom"><span>Интерфейс 0.1.2</span><span className="sidebar-dot" /> <span>{desktop ? 'Настольная версия' : 'Демо интерфейса'}</span></div>
       </aside>
 
       <main className="workspace">
         <header className="topbar">
-          <div className="breadcrumb"><span>Рабочее пространство</span><ChevronRight size={15} /><strong>{page === 'work' ? 'Обработка' : page === 'history' ? 'Сеанс' : page === 'settings' ? 'Настройки' : 'О программе'}</strong></div>
-          <button className="theme-control" type="button" onClick={() => setTheme(theme === 'light' ? 'dark' : 'light')} aria-label={theme === 'light' ? 'Включить тёмную тему' : 'Включить светлую тему'} title={theme === 'light' ? 'Тёмная тема' : 'Светлая тема'}>{theme === 'light' ? <Moon size={18} /> : <Sun size={18} />}</button>
+          <div className="command-title">
+            <span className="command-kicker">{page === 'work' ? active ? 'ТЕКУЩИЙ ДОКУМЕНТ' : 'ЛОКАЛЬНОЕ РАБОЧЕЕ ПРОСТРАНСТВО' : 'РАБОЧЕЕ ПРОСТРАНСТВО'}</span>
+            <strong title={page === 'work' ? active?.name : undefined}>{page === 'work' ? active?.name ?? 'Обработка документов' : page === 'history' ? 'Сеанс' : page === 'settings' ? 'Настройки' : 'О программе'}</strong>
+          </div>
+          <div className="topbar-actions">
+            {page === 'work' && active && <span className="command-local"><LockKeyhole size={15} /> На этом устройстве</span>}
+            <button className="theme-control" type="button" onClick={() => setTheme(theme === 'light' ? 'dark' : 'light')} aria-label={theme === 'light' ? 'Включить тёмную тему' : 'Включить светлую тему'} title={theme === 'light' ? 'Тёмная тема' : 'Светлая тема'}>{theme === 'light' ? <Moon size={18} /> : <Sun size={18} />}</button>
+          </div>
         </header>
 
         {globalError && <div role="alert" className="global-error"><AlertCircle size={17} />{globalError}<button onClick={() => setGlobalError('')} aria-label="Закрыть сообщение"><X size={16} /></button></div>}
 
         {page === 'work' && <div className="work-content">
-          <div className="page-heading"><div><span className="eyebrow">РАБОТА С ДОКУМЕНТАМИ</span><h1>Обезличивание файлов</h1><p>Добавьте файлы, проверьте каждую находку и сохраните проверенный результат.</p></div><button className="button-primary heading-add" onClick={addFiles}><Plus size={18} /> Добавить файлы</button></div>
-
           {items.length === 0 ? <div className="empty-stage">
-            <div className={`drop-area ${dragging ? 'drop-active' : ''}`}>
-              <img className="prism-art" src="/neitra-prism.svg" alt="" aria-hidden="true" />
-              <div className="drop-icon"><UploadCloud size={31} strokeWidth={1.8} /></div>
-              <h2>Начните с документа</h2><p>{desktop ? 'Выберите TXT, DOCX, XML, CSV или JSON.' : 'Перетащите TXT-файл сюда или выберите его на компьютере.'}</p>
-              <button className="button-primary" onClick={addFiles}><FolderOpen size={18} /> Выбрать файлы</button>
-              <span className="drop-format">TXT · DOCX · XML · CSV · JSON</span>
+            <section className={`drop-area ${dragging ? 'drop-active' : ''}`} aria-label="Добавление документов">
+              <div className="empty-intro">
+                <span className="eyebrow">ПРОВЕРКА ДОКУМЕНТОВ ОСТАЁТСЯ ЛОКАЛЬНО</span>
+                <h1>Обезличивание файлов</h1>
+                <p>{desktop ? 'Найдите личные данные, выберите, что скрыть, и сохраните проверенный результат.' : 'Перетащите TXT-файл сюда или выберите его на компьютере. Содержимое демо не отправляется.'}</p>
+                <button className="button-primary" onClick={addFiles}><FolderOpen size={18} /> Выбрать файлы</button>
+                <div className="drop-format"><span>Форматы</span><div className="format-chips"><span>TXT</span><span>DOCX</span><span>XML</span><span>CSV</span><span>JSON</span></div></div>
+              </div>
+              <div className="prism-stage">
+                <div className="prism-halo" aria-hidden="true" />
+                <img className="prism-art" src="/neitra-prism.svg" alt="" aria-hidden="true" />
+                <div className="prism-caption"><span className="prism-caption-icon"><LockKeyhole size={16} /></span><span><strong>Под вашим контролем</strong><small>Сохранение — только после проверки</small></span></div>
+              </div>
+            </section>
+            <div className="steps-row">
+              <section className="step-card"><span className="step-number">01</span><div><strong>Добавьте файлы</strong><p>Можно выбрать несколько документов</p></div></section>
+              <section className="step-card"><span className="step-number">02</span><div><strong>Проверьте находки</strong><p>Откройте фрагмент и решите по нему</p></div></section>
+              <section className="step-card"><span className="step-number">03</span><div><strong>Сохраните результат</strong><p>Сверка файла перед завершением</p></div></section>
             </div>
-            <div className="steps-row"><div><span>01</span><strong>Добавьте</strong><p>Один файл или несколько</p></div><div><span>02</span><strong>Проверьте</strong><p>Находки в коротком контексте</p></div><div><span>03</span><strong>Сохраните</strong><p>После проверки результата</p></div></div>
           </div> : <>
+            <h1 className="sr-only">Проверка и обезличивание документов</h1>
             <div className="queue-toolbar"><div><strong>Файлы в сеансе</strong><span>{completed} из {items.length} обработано{pending ? ` · ${pending} в очереди` : ''}</span></div><button className="button-quiet" onClick={addFiles}><Plus size={16} /> Добавить</button></div>
             <div className="file-strip" aria-label="Файлы сеанса">
               {items.map(item => <button key={item.key} type="button" className={`file-chip ${active?.key === item.key ? 'selected' : ''}`} onClick={() => { setSelected(item.key); setFilter('all'); setView('before'); setFindingPage(0); setFocusTarget(null); setReviewNotice(null) }}>
@@ -659,7 +675,7 @@ export default function App() {
         {page === 'help' && <div className="secondary-page"><span className="eyebrow">СПРАВКА</span><h1>Как проверить документ</h1><p>Доступны TXT, DOCX, XML, CSV и JSON. DOCX сохраняется как текст; XML, CSV и JSON сохраняют структуру полей.</p><div className="help-grid"><section><FilePlus2 size={22} /><strong>1. Добавьте файлы</strong><p>Выберите несколько файлов{desktop ? ' TXT, DOCX, XML, CSV или JSON.' : ' TXT или перетащите их в окно.'}</p></section><section><ListFilter size={22} /><strong>2. Решите по каждой находке</strong><p>Откройте короткий фрагмент, затем нажмите «Скрыть» или «Оставить».</p></section><section><FileCheck2 size={22} /><strong>3. Создайте результат</strong><p>Программа повторно откроет новый файл и проверит выбранные замены перед сообщением об успехе.</p></section></div><div className="help-note"><AlertCircle size={19} />Автоматический поиск может пропустить данные. Перед передачей результата другому получателю просмотрите его целиком.</div><button className="button-primary" onClick={() => setPage('work')}><ArrowLeft size={17} /> К обработке</button></div>}
       </main>
 
-      {page === 'work' && <aside className="inspector" aria-label="Панель находок">
+      {page === 'work' && active && <aside className="inspector" aria-label="Панель находок">
         <div className="inspector-heading"><span className="inspector-icon"><ShieldCheck size={18} /></span><div><strong>Находки</strong><small>Проверка по документу</small></div><span className="inspector-count">{findings.length}</span></div>
         {!active || !active.result ? <div className="inspector-empty"><div className="inspector-illustration"><Search size={30} strokeWidth={1.5} /></div><h2>Находки появятся здесь</h2><p>После добавления файла покажем короткие фрагменты с контекстом и сообщим о непроверенных частях.</p><div className="inspector-separator" /><strong>В текущем срезе</strong><div className="scope-row"><span className="scope-dot" /> TXT/DOCX: электронная почта и телефоны</div><div className="scope-row"><span className="scope-dot" /> XML/CSV/JSON: ФИО, адреса и реквизиты по правилам</div><div className="scope-row"><span className="scope-dot" /> Возможные совпадения для ручной проверки</div><div className="scope-row"><span className="scope-dot" /> Повторная проверка сохранённого файла</div></div> : <>
           <div className="inspector-summary"><div><strong>{findings.length - unreviewed}<span> / {findings.length}</span></strong><small>решений принято</small></div><div className="mini-track"><span style={{ width: `${findings.length ? ((findings.length - unreviewed) / findings.length) * 100 : 100}%` }} /></div></div>

@@ -225,7 +225,90 @@ function Get-NeitraInstallEntries {
     return $matching
 }
 
-function Invoke-NeitraShortcut([System.IO.FileInfo]$shortcut, [string]$mainExe, [string]$installDir) {
+function Set-NeitraShortcutIcon([string]$shortcutPath, [string]$iconPath, [string]$targetPath = '') {
+    $shell = $null
+    $link = $null
+    try {
+        $shell = New-Object -ComObject WScript.Shell
+        $link = $shell.CreateShortcut($shortcutPath)
+        if (-not [string]::IsNullOrWhiteSpace($targetPath)) {
+            $link.TargetPath = $targetPath
+            $link.WorkingDirectory = Split-Path -Parent $targetPath
+            $link.Description = 'Neitra installer icon refresh smoke test'
+        }
+        $link.IconLocation = "$iconPath,0"
+        $link.Save()
+    } finally {
+        if ($link -and [Runtime.InteropServices.Marshal]::IsComObject($link)) {
+            [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($link)
+        }
+        if ($shell -and [Runtime.InteropServices.Marshal]::IsComObject($shell)) {
+            [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell)
+        }
+    }
+}
+
+function Get-NeitraShortcutIconPath([string]$iconLocation) {
+    if ([string]::IsNullOrWhiteSpace($iconLocation)) {
+        throw 'The Neitra shortcut has a blank IconLocation.'
+    }
+    $iconPath = $iconLocation.Trim().Trim('"')
+    if ($iconPath -match '^(.*),\s*-?\d+$') {
+        $iconPath = $Matches[1].Trim().Trim('"')
+    }
+    if ([string]::IsNullOrWhiteSpace($iconPath)) {
+        throw "The Neitra shortcut has an invalid IconLocation: '$iconLocation'."
+    }
+    return [IO.Path]::GetFullPath($iconPath)
+}
+
+function Assert-NeitraShortcutIcon([string]$shortcutPath, [string]$expectedIconPath) {
+    $shell = $null
+    $link = $null
+    try {
+        $shell = New-Object -ComObject WScript.Shell
+        $link = $shell.CreateShortcut($shortcutPath)
+        $actualIconPath = Get-NeitraShortcutIconPath ([string]$link.IconLocation)
+        if (-not [string]::Equals(
+            $actualIconPath,
+            [IO.Path]::GetFullPath($expectedIconPath),
+            [StringComparison]::OrdinalIgnoreCase
+        )) {
+            throw "Shortcut $shortcutPath points to icon '$actualIconPath' instead of '$expectedIconPath'."
+        }
+    } finally {
+        if ($link -and [Runtime.InteropServices.Marshal]::IsComObject($link)) {
+            [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($link)
+        }
+        if ($shell -and [Runtime.InteropServices.Marshal]::IsComObject($shell)) {
+            [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell)
+        }
+    }
+}
+
+function Get-NeitraShortcutMetadata([string]$shortcutPath) {
+    $shell = $null
+    $link = $null
+    try {
+        $shell = New-Object -ComObject WScript.Shell
+        $link = $shell.CreateShortcut($shortcutPath)
+        return [pscustomobject]@{
+            TargetPath = [string]$link.TargetPath
+            Arguments = [string]$link.Arguments
+            WorkingDirectory = [string]$link.WorkingDirectory
+            Description = [string]$link.Description
+        }
+    } finally {
+        if ($link -and [Runtime.InteropServices.Marshal]::IsComObject($link)) {
+            [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($link)
+        }
+        if ($shell -and [Runtime.InteropServices.Marshal]::IsComObject($shell)) {
+            [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell)
+        }
+    }
+}
+
+function Invoke-NeitraShortcut([System.IO.FileInfo]$shortcut, [string]$mainExe, [string]$installDir, [string]$expectedIconPath) {
     $beforeLaunch = Get-NeitraProcessSnapshot
     $shell = $null
     $link = $null
@@ -241,6 +324,7 @@ function Invoke-NeitraShortcut([System.IO.FileInfo]$shortcut, [string]$mainExe, 
         Write-Host "Shortcut: $($shortcut.FullName)"
         Write-Host "  TargetPath='$target'; Arguments='$arguments'; WorkingDirectory='$workingDirectory'; Description='$description'; IconLocation='$iconLocation'"
         Write-Host "  Length=$($item.Length); LastWriteTimeUtc=$($item.LastWriteTimeUtc.ToString('o'))"
+        Assert-NeitraShortcutIcon $shortcut.FullName $expectedIconPath
         if (-not [string]::IsNullOrWhiteSpace($target) -and
             -not [string]::Equals($target, $mainExe, [StringComparison]::OrdinalIgnoreCase)) {
             throw "Shortcut $($shortcut.FullName) targets '$target' instead of '$mainExe'."
@@ -268,10 +352,20 @@ function Assert-NeitraShortcuts([string]$mainExe, [string]$installDir) {
     if ($startShortcuts.Count -ne 1) {
         throw "Expected one per-user Start menu shortcut; found $($startShortcuts.Count)."
     }
-    # Desktop shortcut is checked when present because the installer lets the
-    # user choose it and silent-mode behavior can vary by Tauri version.
+    $desktopShortcuts = @(Get-NeitraDesktopShortcuts)
+    if ($desktopShortcuts.Count -ne 1) {
+        throw "Expected one desktop shortcut in the isolated smoke run; found $($desktopShortcuts.Count)."
+    }
+    $expectedIconPath = Join-Path $installDir ("neitra-icon-$($config.version).ico")
     foreach ($shortcut in @(Get-NeitraShortcuts)) {
-        Invoke-NeitraShortcut $shortcut $mainExe $installDir
+        Invoke-NeitraShortcut $shortcut $mainExe $installDir $expectedIconPath
+    }
+}
+
+function Assert-NeitraShortcutIcons([string]$installDir) {
+    $expectedIconPath = Join-Path $installDir ("neitra-icon-$($config.version).ico")
+    foreach ($shortcut in @(Get-NeitraShortcuts)) {
+        Assert-NeitraShortcutIcon $shortcut.FullName $expectedIconPath
     }
 }
 
@@ -292,8 +386,11 @@ if (Test-Path -LiteralPath $installDir) {
     throw 'The unique smoke installation directory already exists.'
 }
 $installStarted = $false
+$installedIcon = Join-Path $installDir ("neitra-icon-$($config.version).ico")
 $script:baselineProcesses = Get-NeitraProcessSnapshot
 try {
+    $mainExe = Join-Path $installDir 'neitra.exe'
+    $legacyIconPath = Join-Path $installDir 'neitra-icon-legacy.ico'
     $installStarted = $true
     $installExitCode = Invoke-NeitraInstallerProcess -filePath $installers[0].FullName -action 'Silent NSIS installation' -timeoutSeconds 180 -additionalArguments @("/D=$installDir")
     if ($installExitCode -ne 0) {
@@ -324,17 +421,60 @@ try {
         throw "The installer used '$registeredInstallDir' instead of the isolated smoke directory '$installDir'."
     }
 
-    $mainExe = Join-Path $installDir 'neitra.exe'
     $sidecar = Join-Path $installDir 'neitra-engine.exe'
     $uninstaller = Join-Path $installDir 'uninstall.exe'
     $installedRuntime = Join-Path $installDir '_internal'
+    $stagedIcon = 'src-tauri/icons/icon.ico'
     foreach ($file in @($mainExe, $sidecar, $uninstaller)) {
         if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
             throw "The installed package is missing $file"
         }
     }
+    if (-not (Test-Path -LiteralPath $installedIcon -PathType Leaf)) {
+        throw "The installed package is missing the shortcut icon $installedIcon"
+    }
+    if ((Get-FileHash -LiteralPath $stagedIcon -Algorithm SHA256).Hash -ne
+        (Get-FileHash -LiteralPath $installedIcon -Algorithm SHA256).Hash) {
+        throw 'The installed shortcut icon does not match the staged ICO asset.'
+    }
+    $desktopShortcutPath = Join-Path $desktopDir $shortcutName
+    if (-not (Test-Path -LiteralPath $desktopShortcutPath -PathType Leaf)) {
+        # Some Tauri versions skip Desktop creation in silent mode. Add a
+        # product-named test link in the disposable runner so the update pass
+        # always verifies both supported shortcut locations.
+        Set-NeitraShortcutIcon $desktopShortcutPath $installedIcon $mainExe
+    }
     if (-not (Test-Path -LiteralPath $installedRuntime -PathType Container)) {
         throw "The installed package is missing $installedRuntime"
+    }
+    Assert-NeitraShortcuts $mainExe $installDir
+
+    # Simulate shortcuts carried forward from a release whose IconLocation
+    # did not point to a branded ICO. /UPDATE makes NSIS keep the existing
+    # shortcuts, so the hook must repair each IconLocation itself.
+    $shortcutMetadataBeforeUpdate = @{}
+    foreach ($shortcut in @(Get-NeitraShortcuts)) {
+        Set-NeitraShortcutIcon $shortcut.FullName $legacyIconPath
+        $shortcutMetadataBeforeUpdate[$shortcut.FullName] = Get-NeitraShortcutMetadata $shortcut.FullName
+    }
+    $updateExitCode = Invoke-NeitraInstallerProcess -filePath $installers[0].FullName -action 'Silent NSIS icon-refresh update' -timeoutSeconds 180 -additionalArguments @('/UPDATE', "/D=$installDir")
+    if ($updateExitCode -ne 0) {
+        throw "Silent NSIS icon-refresh update failed with exit code $updateExitCode."
+    }
+    if ((Get-FileHash -LiteralPath $stagedIcon -Algorithm SHA256).Hash -ne
+        (Get-FileHash -LiteralPath $installedIcon -Algorithm SHA256).Hash) {
+        throw 'The shortcut icon changed or disappeared during the update pass.'
+    }
+    Assert-NeitraShortcutIcons $installDir
+    foreach ($shortcut in @(Get-NeitraShortcuts)) {
+        $before = $shortcutMetadataBeforeUpdate[$shortcut.FullName]
+        $after = Get-NeitraShortcutMetadata $shortcut.FullName
+        if (-not [string]::Equals([string]$before.TargetPath, [string]$after.TargetPath, [StringComparison]::OrdinalIgnoreCase) -or
+            -not [string]::Equals([string]$before.Arguments, [string]$after.Arguments, [StringComparison]::Ordinal) -or
+            -not [string]::Equals([string]$before.WorkingDirectory, [string]$after.WorkingDirectory, [StringComparison]::OrdinalIgnoreCase) -or
+            -not [string]::Equals([string]$before.Description, [string]$after.Description, [StringComparison]::Ordinal)) {
+            throw "The icon-refresh update changed launch metadata for $($shortcut.FullName)."
+        }
     }
     Assert-NeitraShortcuts $mainExe $installDir
 
@@ -366,7 +506,7 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "The installed sidecar smoke test failed with exit code $LASTEXITCODE."
     }
-    Write-Host "Installed NSIS package and sidecar verified at $installDir"
+    Write-Host "Installed NSIS package, icon-refresh update and sidecar verified at $installDir"
 }
 finally {
     if ([string]::IsNullOrWhiteSpace($installDir)) {
@@ -407,6 +547,7 @@ finally {
                 if (@(Get-NeitraInstallEntries).Count -eq 0 -and
                     -not (Test-Path -LiteralPath (Join-Path $installDir 'neitra.exe')) -and
                     -not (Test-Path -LiteralPath (Join-Path $installDir 'neitra-engine.exe')) -and
+                    -not (Test-Path -LiteralPath $installedIcon) -and
                     @(Get-NeitraShortcuts).Count -eq 0) {
                     break
                 }
@@ -415,8 +556,9 @@ finally {
             if (@(Get-NeitraInstallEntries).Count -ne 0 -or
                 (Test-Path -LiteralPath (Join-Path $installDir 'neitra.exe')) -or
                 (Test-Path -LiteralPath (Join-Path $installDir 'neitra-engine.exe')) -or
+                (Test-Path -LiteralPath $installedIcon) -or
                 @(Get-NeitraShortcuts).Count -ne 0) {
-                throw 'Silent NSIS uninstallation left its registry entry, executables or shortcuts.'
+                throw 'Silent NSIS uninstallation left its registry entry, executables, shortcut icon or shortcuts.'
             }
             Write-Host 'Silent NSIS uninstallation verified.'
         } elseif ($installStarted -and (Test-Path -LiteralPath $installDir -PathType Container)) {
