@@ -7,6 +7,7 @@ use std::{
     time::Duration,
 };
 
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -15,7 +16,9 @@ use tauri_plugin_dialog::{DialogExt, FilePath, MessageDialogButtons, MessageDial
 use tauri_plugin_shell::{process::CommandEvent, ShellExt};
 use tokio::{sync::Mutex as AsyncMutex, time::Instant};
 
-const MAX_FRAME: usize = 8 * 1024 * 1024;
+const MAX_REQUEST_FRAME: usize = 16 * 1024 * 1024;
+const MAX_RESPONSE_FRAME: usize = 8 * 1024 * 1024;
+const MAX_DOCX_SOURCE_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_PREVIEW: u64 = 1024 * 1024;
 const MAX_VERIFIED_OUTPUT: u64 = 12 * 1024 * 1024;
 const ENGINE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -115,6 +118,70 @@ fn selected_path(path: &str, state: &BridgeState) -> Result<PathBuf, &'static st
         return Err("Выберите этот файл через диалог приложения.");
     }
     Ok(real)
+}
+
+fn selected_path(path: &str, state: &BridgeState) -> Result<PathBuf, &'static str> {
+    let real = canonical_file(Path::new(path))?;
+    let selected = state
+        .selected_files
+        .lock()
+        .map_err(|_| "Список выбранных файлов недоступен.")?;
+    if !selected.contains(&real) {
+        return Err("Выберите этот файл через диалог приложения.");
+    }
+    Ok(real)
+}
+
+fn read_docx_snapshot(path: &Path) -> Result<Vec<u8>, &'static str> {
+    let file = File::open(path).map_err(|_| "READ_FAILED")?;
+    let metadata = file.metadata().map_err(|_| "READ_FAILED")?;
+    if !metadata.is_file() {
+        return Err("UNSUPPORTED_PROFILE");
+    }
+    if metadata.len() > MAX_DOCX_SOURCE_BYTES {
+        return Err("RESOURCE_LIMIT");
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_DOCX_SOURCE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "READ_FAILED")?;
+    if bytes.len() as u64 > MAX_DOCX_SOURCE_BYTES {
+        return Err("RESOURCE_LIMIT");
+    }
+    Ok(bytes)
+}
+
+fn v2_sidecar_snapshot_request(
+    request: &Value,
+    source_path: &Path,
+    source_bytes: &[u8],
+) -> Result<Value, &'static str> {
+    if source_bytes.len() as u64 > MAX_DOCX_SOURCE_BYTES {
+        return Err("RESOURCE_LIMIT");
+    }
+    let source_name = source_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("INVALID_REQUEST")?;
+    if source_name.is_empty()
+        || source_name == "."
+        || source_name == ".."
+        || source_name.contains('/')
+        || source_name.contains('\\')
+        || source_name.contains('\0')
+        || !has_extension(Path::new(source_name), "docx")
+    {
+        return Err("INVALID_REQUEST");
+    }
+    let mut sidecar_request = request.clone();
+    let object = sidecar_request.as_object_mut().ok_or("INVALID_REQUEST")?;
+    object.remove("path");
+    object.insert("source_name".into(), Value::String(source_name.to_owned()));
+    object.insert(
+        "source_bytes_b64".into(),
+        Value::String(BASE64_STANDARD.encode(source_bytes)),
+    );
+    Ok(sidecar_request)
 }
 
 fn selected_dir(path: &str, state: &BridgeState) -> Result<PathBuf, &'static str> {
@@ -1129,7 +1196,7 @@ async fn send_to_sidecar(app: &AppHandle, request: &Value) -> Result<Value, Valu
     let error = |code, message| safe_error_version(version, code, message);
     let payload = serde_json::to_vec(request)
         .map_err(|_| error("BAD_REQUEST", "Некорректный запрос."))?;
-    if payload.is_empty() || payload.len() > MAX_FRAME {
+    if payload.is_empty() || payload.len() > MAX_REQUEST_FRAME {
         return Err(error("FRAME_TOO_LARGE", "Запрос превышает допустимый размер."));
     }
     let mut frame = Vec::with_capacity(4 + payload.len());
@@ -1161,14 +1228,14 @@ async fn send_to_sidecar(app: &AppHandle, request: &Value) -> Result<Value, Valu
         };
         match event {
             Some(CommandEvent::Stdout(bytes)) => {
-                if output.len().saturating_add(bytes.len()) > MAX_FRAME + 4 {
+                if output.len().saturating_add(bytes.len()) > MAX_RESPONSE_FRAME + 4 {
                     let _ = child.kill();
                     return Err(error("ENGINE_PROTOCOL", "Ответ ядра превышает предел."));
                 }
                 output.extend_from_slice(&bytes);
                 if output.len() >= 4 {
                     let declared = u32::from_be_bytes(output[..4].try_into().expect("four bytes")) as usize;
-                    if declared == 0 || declared > MAX_FRAME || output.len() > declared + 4 {
+                    if declared == 0 || declared > MAX_RESPONSE_FRAME || output.len() > declared + 4 {
                         let _ = child.kill();
                         return Err(error("ENGINE_PROTOCOL", "Некорректный ответ ядра."));
                     }
@@ -1190,7 +1257,7 @@ async fn send_to_sidecar(app: &AppHandle, request: &Value) -> Result<Value, Valu
         return Err(error("ENGINE_IO", "Ядро не завершило обработку."));
     }
     let declared = u32::from_be_bytes(output[..4].try_into().expect("four bytes")) as usize;
-    if declared == 0 || declared > MAX_FRAME || declared + 4 != output.len() {
+    if declared == 0 || declared > MAX_RESPONSE_FRAME || declared + 4 != output.len() {
         return Err(error("ENGINE_PROTOCOL", "Некорректный ответ ядра."));
     }
     let response: Value = serde_json::from_slice(&output[4..])
@@ -1221,7 +1288,12 @@ async fn send_to_sidecar(app: &AppHandle, request: &Value) -> Result<Value, Valu
     Ok(response)
 }
 
-fn remember_v2_analysis(request: &Value, response: &Value, state: &BridgeState) -> Result<(), Value> {
+fn remember_v2_analysis(
+    request: &Value,
+    response: &Value,
+    source_sha256: &str,
+    state: &BridgeState,
+) -> Result<(), Value> {
     let error = |code, message| safe_error_version(2, code, message);
     let path = request.get("path").and_then(Value::as_str)
         .ok_or_else(|| error("ENGINE_PROTOCOL", "Некорректный путь анализа."))?;
@@ -1229,6 +1301,9 @@ fn remember_v2_analysis(request: &Value, response: &Value, state: &BridgeState) 
         .map_err(|_| error("FILE_NOT_SELECTED", "Выберите файл через диалог приложения."))?;
     let analysis = analyzed_docx_from_response(response)
         .ok_or_else(|| error("ENGINE_PROTOCOL", "Ответ анализа нельзя закрепить за сеансом."))?;
+    if analysis.source_sha256 != source_sha256 {
+        return Err(error("SOURCE_CHANGED", "Снимок исходного файла не совпадает с результатом анализа."));
+    }
     let mut analyses = state.analyzed_docx.lock()
         .map_err(|_| error("ANALYSIS_STATE_UNAVAILABLE", "Состояние анализа недоступно."))?;
     if analyses.len() >= 128 && !analyses.contains_key(&real) {
@@ -1262,27 +1337,65 @@ async fn engine_request(
             }
         }
     }
-    if v2_export {
-        let source_path = Path::new(request.get("path").and_then(Value::as_str).unwrap_or_default());
-        let source_sha256 = request.get("source_sha256").and_then(Value::as_str).unwrap_or_default();
-        let manifest_digest = request.get("manifest_digest").and_then(Value::as_str).unwrap_or_default();
-        let output_dir = Path::new(request.get("output_dir").and_then(Value::as_str).unwrap_or_default());
-        if consume_docx_loss_consent(source_path, source_sha256, manifest_digest, output_dir, &state).is_err() {
-            return Ok(safe_error_version(2, "LOSS_CONFIRMATION_REQUIRED", "Подтвердите потерю оформления в системном диалоге перед экспортом."));
+
+    let mut sidecar_request = request.clone();
+    let mut host_source_sha256 = None;
+    if v2_analyze || v2_export {
+        let source_text = request.get("path").and_then(Value::as_str).unwrap_or_default();
+        let source_path = Path::new(source_text);
+        let source_bytes = match read_docx_snapshot(source_path) {
+            Ok(bytes) => bytes,
+            Err("RESOURCE_LIMIT") => {
+                return Ok(safe_error_version(2, "RESOURCE_LIMIT", "Файл превышает ограничение обработки."));
+            }
+            Err("UNSUPPORTED_PROFILE") => {
+                return Ok(safe_error_version(2, "UNSUPPORTED_PROFILE", "Требуется обычный DOCX-файл."));
+            }
+            Err(_) => {
+                return Ok(safe_error_version(2, "READ_FAILED", "Не удалось прочитать выбранный DOCX."));
+            }
+        };
+        let source_sha256 = format!("{:x}", Sha256::digest(&source_bytes));
+        if v2_export
+            && request.get("source_sha256").and_then(Value::as_str) != Some(source_sha256.as_str())
+        {
+            return Ok(safe_error_version(2, "SOURCE_CHANGED", "Исходный файл изменился после анализа."));
         }
-        // The sidecar's internal profile requires this marker. Only the Rust
-        // host adds it after consuming the one-use native confirmation.
-        request.as_object_mut().expect("validated request object").insert(
-            "accepted_loss_policy".into(),
-            Value::String(DOCX_LOSS_POLICY.to_owned()),
-        );
+        if v2_export {
+            let manifest_digest = request.get("manifest_digest").and_then(Value::as_str).unwrap_or_default();
+            let output_dir = Path::new(request.get("output_dir").and_then(Value::as_str).unwrap_or_default());
+            if consume_docx_loss_consent(
+                source_path,
+                &source_sha256,
+                manifest_digest,
+                output_dir,
+                &state,
+            ).is_err() {
+                return Ok(safe_error_version(2, "LOSS_CONFIRMATION_REQUIRED", "Подтвердите потерю оформления в системном диалоге перед экспортом."));
+            }
+        }
+        sidecar_request = match v2_sidecar_snapshot_request(&request, source_path, &source_bytes) {
+            Ok(snapshot) => snapshot,
+            Err("RESOURCE_LIMIT") => {
+                return Ok(safe_error_version(2, "RESOURCE_LIMIT", "Файл превышает ограничение обработки."));
+            }
+            Err(_) => {
+                return Ok(safe_error_version(2, "INVALID_REQUEST", "Некорректный снимок выбранного DOCX."));
+            }
+        };
+        host_source_sha256 = Some(source_sha256);
     }
-    let response = send_to_sidecar(&app, &request)
+
+    // DOCX is passed to Python as one bounded immutable snapshot. The sidecar
+    // cannot reopen a renderer-selected path between validation and inspection.
+    let response = send_to_sidecar(&app, &sidecar_request)
         .await
         .unwrap_or_else(|error| error);
     if v2_analyze && response.get("ok") == Some(&Value::Bool(true)) {
-        if let Err(error) = remember_v2_analysis(&request, &response, &state) {
-            return Ok(error);
+        if let Some(source_sha256) = host_source_sha256.as_deref() {
+            if let Err(error) = remember_v2_analysis(&request, &response, source_sha256, &state) {
+                return Ok(error);
+            }
         }
     }
     if request.get("op").and_then(Value::as_str) == Some("export")
@@ -1318,7 +1431,8 @@ mod tests {
         analyzed_docx_from_response, authorize_export, canonical_manifest_digest,
         consume_docx_loss_consent, decision_ids_match, invalidate_docx_analysis,
         valid_v2_analyze_response, validate_v2_request, verify_output_bytes,
-        v2_part_checks_match, AnalyzedDocx, BridgeState, DocxLossConsent, MAX_VERIFIED_OUTPUT,
+        v2_part_checks_match, v2_sidecar_snapshot_request, read_docx_snapshot, AnalyzedDocx,
+        BridgeState, DocxLossConsent, MAX_DOCX_SOURCE_BYTES, MAX_VERIFIED_OUTPUT,
     };
     use serde_json::{json, Map, Value};
     use sha2::{Digest, Sha256};
@@ -1579,6 +1693,45 @@ mod tests {
                 output_dir,
             },
         );
+    }
+
+    #[test]
+    fn v2_sidecar_request_contains_snapshot_bytes_without_renderer_path() {
+        let request = json!({"v": 2, "op": "analyze", "path": "source.docx"});
+        let internal = v2_sidecar_snapshot_request(
+            &request,
+            Path::new("nested/source.docx"),
+            b"docx bytes",
+        ).expect("valid DOCX snapshot");
+
+        assert!(internal.get("path").is_none());
+        assert_eq!(internal["source_name"], "source.docx");
+        assert_eq!(internal["source_bytes_b64"], "ZG9jeCBieXRlcw==");
+    }
+
+    #[test]
+    fn v2_sidecar_snapshot_rejects_non_docx_name_and_oversized_input() {
+        let request = json!({"v": 2, "op": "analyze", "path": "source.docx"});
+        assert_eq!(
+            v2_sidecar_snapshot_request(&request, Path::new("source.txt"), b"bytes"),
+            Err("INVALID_REQUEST"),
+        );
+        assert_eq!(
+            v2_sidecar_snapshot_request(
+                &request,
+                Path::new("source.docx"),
+                &vec![0; MAX_DOCX_SOURCE_BYTES as usize + 1],
+            ),
+            Err("RESOURCE_LIMIT"),
+        );
+    }
+
+    #[test]
+    fn rust_host_source_snapshot_enforces_docx_limit() {
+        let dir = TestDir::new();
+        let source = dir.0.join("oversized.docx");
+        fs::write(&source, vec![0; MAX_DOCX_SOURCE_BYTES as usize + 1]).expect("write oversized DOCX");
+        assert_eq!(read_docx_snapshot(&source), Err("RESOURCE_LIMIT"));
     }
 
     #[test]
