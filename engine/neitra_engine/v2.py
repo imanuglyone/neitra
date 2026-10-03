@@ -6,13 +6,14 @@ target-PC verification remain pending. This module stays separate from TXT v1.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
-import stat
 import tempfile
 from typing import Any
 import uuid
@@ -78,28 +79,41 @@ def _decisions(value: Any) -> dict[str, str]:
     return decisions
 
 
-def _source(path: Path) -> tuple[bytes, str]:
-    if path.suffix.lower() != ".docx":
+def _source_name(value: Any) -> str:
+    if not isinstance(value, str) or not value or value in {".", ".."} or "\x00" in value:
+        _fail("INVALID_SOURCE_NAME", "Некорректное имя исходного файла.")
+    if (
+        any(char in value for char in "/\\<>:\"|?*")
+        or any(ord(char) < 32 for char in value)
+        or value.endswith((" ", "."))
+        or PurePosixPath(value).name != value
+        or PureWindowsPath(value).name != value
+        or PurePosixPath(value).is_absolute()
+        or PureWindowsPath(value).is_absolute()
+        or PureWindowsPath(value).drive
+    ):
+        _fail("INVALID_SOURCE_NAME", "Имя исходного файла должно быть одним именем DOCX.")
+    if not value.lower().endswith(".docx") or len(value) <= len(".docx"):
         _fail("UNSUPPORTED_PROFILE", "Профиль файла не поддерживается.")
+    return value
+
+
+def _source_snapshot(source_name: Any, encoded: Any) -> tuple[bytes, str, str]:
+    name = _source_name(source_name)
+    if not isinstance(encoded, str):
+        _fail("INVALID_REQUEST", "Некорректные байты исходного файла.")
+    max_encoded = 4 * ((MAX_SOURCE_BYTES + 2) // 3)
+    if len(encoded) > max_encoded:
+        _fail("RESOURCE_LIMIT", "Файл превышает ограничение обработки.")
     try:
-        initial = path.lstat()
-        if not stat.S_ISREG(initial.st_mode):
-            _fail("UNSUPPORTED_PROFILE", "Требуется обычный файл.")
-        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
-        if os.name != "nt":
-            flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-        with os.fdopen(os.open(path, flags), "rb") as src:
-            opened = os.fstat(src.fileno())
-            if not stat.S_ISREG(opened.st_mode) or (
-                initial.st_dev, initial.st_ino
-            ) != (opened.st_dev, opened.st_ino):
-                _fail("SOURCE_CHANGED", "Исходный файл изменился при чтении.")
-            raw = src.read(MAX_SOURCE_BYTES + 1)
-        if len(raw) > MAX_SOURCE_BYTES:
-            _fail("RESOURCE_LIMIT", "Файл превышает ограничение обработки.")
-    except (OSError, ValueError) as exc:
-        raise V2Error("READ_FAILED", "Не удалось прочитать исходный файл.") from exc
-    return raw, hashlib.sha256(raw).hexdigest()
+        raw = base64.b64decode(encoded, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise V2Error("INVALID_REQUEST", "Некорректные байты исходного файла.") from exc
+    if base64.b64encode(raw).decode("ascii") != encoded:
+        _fail("INVALID_REQUEST", "Некорректное кодирование исходного файла.")
+    if len(raw) > MAX_SOURCE_BYTES:
+        _fail("RESOURCE_LIMIT", "Файл превышает ограничение обработки.")
+    return raw, hashlib.sha256(raw).hexdigest(), name
 
 
 def _node(
@@ -282,10 +296,11 @@ def _classified(raw: bytes, source_name: str) -> tuple[DocxInspection, dict[str,
 
 
 def _analyze(request: dict[str, Any]) -> dict[str, Any]:
-    _object(request, {"v", "op", "path"})
-    path = _absolute(request["path"])
-    raw, source_hash = _source(path)
-    inspection, manifest, uninspected, codes, texts, spans, findings = _classified(raw, path.name)
+    _object(request, {"v", "op", "source_name", "source_bytes_b64"})
+    raw, source_hash, source_name = _source_snapshot(
+        request["source_name"], request["source_bytes_b64"],
+    )
+    inspection, manifest, uninspected, codes, texts, spans, findings = _classified(raw, source_name)
     if inspection.source_sha256 != source_hash:
         _fail("SOURCE_CHANGED", "Исходный файл изменился при анализе.")
     eligible = inspection.eligible_for_text_export and not codes
@@ -383,7 +398,7 @@ def _check_parts(manifest: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _write_verified_txt(
-    directory: Path, source: Path, source_hash: str, source_text: str,
+    directory: Path, source_raw: bytes, source_hash: str, source_text: str,
     source_segments: tuple[TextSegment, ...], result: str,
     spans: list[dict[str, Any]], findings: list[dict[str, Any]], choices: dict[str, str],
     manifest: dict[str, Any],
@@ -400,11 +415,10 @@ def _write_verified_txt(
             stream.write(raw)
             stream.flush()
             os.fsync(stream.fileno())
-        # Reopen the DOCX and rebuild its text with an independent traversal;
-        # then compare the candidate against a reverse-edit reconstruction.
-        source_raw, current_source_hash = _source(source)
-        if current_source_hash != source_hash:
-            _fail("SOURCE_CHANGED", "Исходный файл изменился до сохранения.")
+        # Rebuild the projection independently from the same immutable bytes
+        # that the host supplied; never reopen a renderer-provided source path.
+        if hashlib.sha256(source_raw).hexdigest() != source_hash:
+            _fail("SOURCE_CHANGED", "Снимок исходного файла изменился.")
         try:
             projected, projected_segments = verify_minimal_text_projection(source_raw)
         except DocxInspectionError as exc:
@@ -417,8 +431,8 @@ def _write_verified_txt(
         decoded = checked.decode("utf-8", errors="strict")
         if checked != raw or decoded != result or decoded != expected:
             _fail("VERIFY_FAILED", "Проверка результата не пройдена.")
-        if hashlib.sha256(_source(source)[0]).hexdigest() != source_hash:
-            _fail("SOURCE_CHANGED", "Исходный файл изменился до сохранения.")
+        if hashlib.sha256(source_raw).hexdigest() != source_hash:
+            _fail("SOURCE_CHANGED", "Снимок исходного файла изменился до сохранения.")
         digest = hashlib.sha256(checked).hexdigest()
         residual = len(detect_findings(decoded, digest))
         if len(_check_parts(manifest)) != len(manifest["nodes"]) - 1:
@@ -435,8 +449,8 @@ def _write_verified_txt(
             _fail("WRITE_FAILED", "Не удалось создать имя результата.")
         if published.read_bytes() != checked:
             _fail("VERIFY_FAILED", "Проверка опубликованного результата не пройдена.")
-        if hashlib.sha256(_source(source)[0]).hexdigest() != source_hash:
-            _fail("SOURCE_CHANGED", "Исходный файл изменился до завершения экспорта.")
+        if hashlib.sha256(source_raw).hexdigest() != source_hash:
+            _fail("SOURCE_CHANGED", "Снимок исходного файла изменился до завершения экспорта.")
         staged.unlink()
         return published, digest, residual
     except (V2Error, OSError, UnicodeDecodeError) as exc:
@@ -457,21 +471,21 @@ def _write_verified_txt(
 
 
 def _export(request: dict[str, Any]) -> dict[str, Any]:
-    _object(request, {"v", "op", "path", "source_sha256", "manifest_digest",
-                      "output_dir", "output_profile", "accepted_loss_policy", "decisions"})
+    _object(request, {"v", "op", "source_name", "source_bytes_b64",
+                      "source_sha256", "manifest_digest", "output_dir",
+                      "output_profile", "decisions"})
     source_hash = _hash(request["source_sha256"])
     manifest_digest = _hash(request["manifest_digest"])
     if request["output_profile"] != OUTPUT_PROFILE:
         _fail("UNSUPPORTED_PROFILE", "Профиль результата не поддерживается.")
-    if request["accepted_loss_policy"] != LOSS_POLICY:
-        _fail("LOSS_POLICY_REQUIRED", "Требуется подтверждение потери оформления.")
     _absolute(request["output_dir"])
     _decisions(request["decisions"])
-    path = _absolute(request["path"])
-    raw, actual_hash = _source(path)
+    raw, actual_hash, source_name = _source_snapshot(
+        request["source_name"], request["source_bytes_b64"],
+    )
     if actual_hash != source_hash:
         _fail("SOURCE_CHANGED", "Исходный файл изменился после анализа.")
-    inspection, manifest, _, codes, texts, spans, findings = _classified(raw, path.name)
+    inspection, manifest, _, codes, texts, spans, findings = _classified(raw, source_name)
     if _digest(manifest) != manifest_digest:
         _fail("MANIFEST_CHANGED", "Состав файла изменился после анализа.")
     if not inspection.eligible_for_text_export or codes or inspection.text is None:
@@ -481,12 +495,12 @@ def _export(request: dict[str, Any]) -> dict[str, Any]:
         _fail("INVALID_DECISIONS", "Требуются решения для всех находок.")
     _reject_conflicting_duplicate_decisions(findings, choices)
     target_dir = _absolute(request["output_dir"])
-    if not target_dir.is_dir() or path == target_dir:
+    if not target_dir.is_dir():
         _fail("INVALID_OUTPUT_DIR", "Папка результата недоступна.")
     assert len(texts) == 1
     replacement = _replace(inspection.text, spans, findings, choices)
     target, digest, residual = _write_verified_txt(
-        target_dir, path, source_hash, inspection.text, inspection.segments, replacement,
+        target_dir, raw, source_hash, inspection.text, inspection.segments, replacement,
         spans, findings, choices, manifest,
     )
     check = {

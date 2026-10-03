@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 from io import BytesIO
 from pathlib import Path
@@ -135,17 +136,27 @@ class V2ContractTests(unittest.TestCase):
         self.target.mkdir()
         self.source.write_bytes(minimal_package(("orphan.txt", b"hidden")))
 
-    def analyze(self) -> dict:
-        return handle_v2({"v": 2, "op": "analyze", "path": str(self.source)})
+    def analyze(self, raw: bytes | None = None) -> dict:
+        snapshot = self.source.read_bytes() if raw is None else raw
+        return handle_v2({
+            "v": 2, "op": "analyze", "source_name": self.source.name,
+            "source_bytes_b64": base64.b64encode(snapshot).decode("ascii"),
+        })
 
-    def export(self, analysis: dict, **extra: object) -> dict:
+    def export(
+        self, analysis: dict, *, raw: bytes | None = None, source_name: str | None = None,
+        **extra: object,
+    ) -> dict:
+        snapshot = self.source.read_bytes() if raw is None else raw
         request = {
-            "v": 2, "op": "export", "path": str(self.source),
+            "v": 2, "op": "export",
+            "source_name": self.source.name if source_name is None else source_name,
+            "source_bytes_b64": base64.b64encode(snapshot).decode("ascii"),
             "source_sha256": analysis["document"]["sha256"],
             "manifest_digest": analysis["document"]["manifest_digest"],
             "output_dir": str(self.target),
             "output_profile": "docx.simple-main-text-to-txt.v1",
-            "accepted_loss_policy": "docx-to-plain-text.v1", "decisions": [],
+            "decisions": [],
         }
         request.update(extra)
         return handle_v2(request)
@@ -188,27 +199,77 @@ class V2ContractTests(unittest.TestCase):
         self.assertIn("zip-comment", {n["id"] for n in response["manifest"]["nodes"]})
         self.assertNotIn("hidden@example.test", str(response))
 
-    def test_source_or_manifest_change_and_explicit_loss(self) -> None:
+    def test_snapshot_hash_and_manifest_binding_and_removed_acceptance_field(self) -> None:
         analysis = self.analyze()
-        self.assertEqual(self.export(analysis, accepted_loss_policy="")["error"]["code"],
-                         "LOSS_POLICY_REQUIRED")
+        self.assertEqual(
+            self.export(analysis, accepted_loss_policy="docx-to-plain-text.v1")["error"]["code"],
+            "INVALID_REQUEST",
+        )
         self.assertEqual(self.export(analysis, manifest_digest="0" * 64)["error"]["code"],
                          "MANIFEST_CHANGED")
-        self.source.write_bytes(minimal_package(("orphan.txt", b"changed")))
-        self.assertEqual(self.export(analysis)["error"]["code"], "SOURCE_CHANGED")
+        changed = minimal_package(("orphan.txt", b"changed"))
+        self.assertEqual(self.export(analysis, raw=changed)["error"]["code"], "SOURCE_CHANGED")
         self.assertEqual(list(self.target.iterdir()), [])
 
-    def test_malformed_requests_are_typed_and_do_not_echo_path(self) -> None:
+    def test_malformed_requests_are_typed_and_do_not_accept_paths(self) -> None:
         sensitive = self.folder / "private-name.pdf"
         sensitive.write_bytes(b"%PDF-1.7")
-        response = handle_v2({"v": 2, "op": "analyze", "path": str(sensitive)})
+        response = handle_v2({
+            "v": 2, "op": "analyze", "source_name": sensitive.name,
+            "source_bytes_b64": base64.b64encode(sensitive.read_bytes()).decode("ascii"),
+        })
         self.assertEqual(response["error"]["code"], "UNSUPPORTED_PROFILE")
         self.assertNotIn(sensitive.name, str(response))
-        self.assertEqual(handle_v2({"v": 2, "op": "analyze", "path": str(self.source),
-                                    "extra": "x"})["error"]["code"], "INVALID_REQUEST")
-        self.assertEqual(handle_v2({"v": 3, "op": "analyze", "path": str(self.source)})
-                         ["error"]["code"], "UNSUPPORTED_VERSION")
-        self.assertEqual(handle_v2({"v": 2, "op": "other"})["error"]["code"], "UNKNOWN_OPERATION")
+        self.assertEqual(
+            handle_v2({"v": 2, "op": "analyze", "path": str(self.source)})["error"]["code"],
+            "INVALID_REQUEST",
+        )
+        valid = {
+            "v": 2, "op": "analyze", "source_name": self.source.name,
+            "source_bytes_b64": base64.b64encode(self.source.read_bytes()).decode("ascii"),
+        }
+        valid["path"] = str(self.source)
+        self.assertEqual(handle_v2(valid)["error"]["code"], "INVALID_REQUEST")
+        self.assertEqual(handle_v2({"v": 3, "op": "analyze"})["error"]["code"],
+                         "UNSUPPORTED_VERSION")
+        self.assertEqual(handle_v2({"v": 2, "op": "other"})["error"]["code"],
+                         "UNKNOWN_OPERATION")
+
+    def test_snapshot_rejects_malformed_base64_oversize_and_traversal_names(self) -> None:
+        malformed = handle_v2({
+            "v": 2, "op": "analyze", "source_name": "synthetic.docx",
+            "source_bytes_b64": "%%%not-base64%%%",
+        })
+        self.assertEqual(malformed["error"]["code"], "INVALID_REQUEST")
+
+        oversized = base64.b64encode(b"x" * (10 * 1024 * 1024 + 1)).decode("ascii")
+        too_large = handle_v2({
+            "v": 2, "op": "analyze", "source_name": "synthetic.docx",
+            "source_bytes_b64": oversized,
+        })
+        self.assertEqual(too_large["error"]["code"], "RESOURCE_LIMIT")
+
+        encoded = base64.b64encode(minimal_package()).decode("ascii")
+        for name in ("../synthetic.docx", r"..\synthetic.docx", r"C:\synthetic.docx"):
+            with self.subTest(source_name=name):
+                rejected = handle_v2({
+                    "v": 2, "op": "analyze", "source_name": name,
+                    "source_bytes_b64": encoded,
+                })
+                self.assertEqual(rejected["error"]["code"], "INVALID_SOURCE_NAME")
+
+    def test_export_uses_the_supplied_immutable_snapshot_not_a_source_path(self) -> None:
+        original = minimal_package()
+        self.source.write_bytes(original)
+        analysis = self.analyze(raw=original)
+        self.source.write_bytes(b"this path is no longer the analyzed document")
+        output = self.export(
+            analysis, raw=original,
+            decisions=[{"id": analysis["findings"][0]["id"], "action": "redact"}],
+        )
+        self.assertTrue(output["ok"], output)
+        self.assertEqual(Path(output["output"]["path"]).read_text(encoding="utf-8"), "[СКРЫТО]")
+        self.assertEqual(self.source.read_bytes(), b"this path is no longer the analyzed document")
 
     def test_minimal_docx_export_reopens_new_txt_and_preserves_source(self) -> None:
         original = minimal_package()

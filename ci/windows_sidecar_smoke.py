@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 from io import BytesIO
@@ -29,6 +30,16 @@ def request(executable: Path, payload: dict) -> dict:
     if result.get("v") != payload.get("v") or not isinstance(result.get("ok"), bool):
         raise AssertionError("Sidecar returned a different protocol version or result shape")
     return result
+
+
+def v2_snapshot(op: str, source_name: str, raw: bytes, **fields: object) -> dict:
+    return {
+        "v": 2,
+        "op": op,
+        "source_name": source_name,
+        "source_bytes_b64": base64.b64encode(raw).decode("ascii"),
+        **fields,
+    }
 
 
 def synthetic_docx(*, orphan: bool) -> bytes:
@@ -102,10 +113,29 @@ def main() -> None:
         source_docx = folder / "Составной документ.docx"
         original_docx = synthetic_docx(orphan=True)
         source_docx.write_bytes(original_docx)
-        analysis_v2 = request(executable, {"v": 2, "op": "analyze", "path": str(source_docx)})
+        analysis_v2 = request(executable, v2_snapshot("analyze", source_docx.name, original_docx))
         if not analysis_v2.get("ok"):
             raise AssertionError(f"DOCX analyze failed: {analysis_v2.get('error', {}).get('code')}")
         document_v2 = analysis_v2["document"]
+
+        malformed_snapshot = request(executable, {
+            "v": 2, "op": "analyze", "source_name": source_docx.name,
+            "source_bytes_b64": "%%%not-base64%%%",
+        })
+        if malformed_snapshot.get("error", {}).get("code") != "INVALID_REQUEST":
+            raise AssertionError("Malformed DOCX snapshot was not rejected")
+        traversal_snapshot = request(executable, v2_snapshot(
+            "analyze", "../" + source_docx.name, original_docx,
+        ))
+        if traversal_snapshot.get("error", {}).get("code") != "INVALID_SOURCE_NAME":
+            raise AssertionError("DOCX snapshot traversal name was not rejected")
+        oversized_snapshot = base64.b64encode(b"x" * (10 * 1024 * 1024 + 1)).decode("ascii")
+        too_large_snapshot = request(executable, {
+            "v": 2, "op": "analyze", "source_name": source_docx.name,
+            "source_bytes_b64": oversized_snapshot,
+        })
+        if too_large_snapshot.get("error", {}).get("code") != "RESOURCE_LIMIT":
+            raise AssertionError("Oversized DOCX snapshot was not rejected")
         if (document_v2.get("sha256") != hashlib.sha256(original_docx).hexdigest()
                 or document_v2.get("coverage") != "incomplete"
                 or document_v2.get("export_allowed") is not False
@@ -118,20 +148,17 @@ def main() -> None:
 
         docx_output = folder / "docx-output"
         docx_output.mkdir()
-        denied = request(executable, {
-            "v": 2,
-            "op": "export",
-            "path": str(source_docx),
-            "source_sha256": document_v2["sha256"],
-            "manifest_digest": document_v2["manifest_digest"],
-            "output_dir": str(docx_output),
-            "output_profile": "docx.simple-main-text-to-txt.v1",
-            "accepted_loss_policy": "docx-to-plain-text.v1",
-            "decisions": [
+        denied = request(executable, v2_snapshot(
+            "export", source_docx.name, original_docx,
+            source_sha256=document_v2["sha256"],
+            manifest_digest=document_v2["manifest_digest"],
+            output_dir=str(docx_output),
+            output_profile="docx.simple-main-text-to-txt.v1",
+            decisions=[
                 {"id": item["id"], "action": "redact"}
                 for item in analysis_v2["findings"]
             ],
-        })
+        ))
         if denied.get("ok") is not False or denied.get("error", {}).get("code") not in {
             "INCOMPLETE_COVERAGE", "OPAQUE_PART", "UNSUPPORTED_PROFILE"
         }:
@@ -142,20 +169,19 @@ def main() -> None:
         simple_docx = folder / "Простой документ.docx"
         simple_raw = synthetic_docx(orphan=False)
         simple_docx.write_bytes(simple_raw)
-        simple = request(executable, {"v": 2, "op": "analyze", "path": str(simple_docx)})
+        simple = request(executable, v2_snapshot("analyze", simple_docx.name, simple_raw))
         if not simple.get("ok") or simple["document"]["coverage"] != "complete" \
                 or simple["document"]["export_allowed"] is not True \
                 or len(simple["findings"]) != 1:
             raise AssertionError("Minimal DOCX did not meet the exact export profile")
-        saved = request(executable, {
-            "v": 2, "op": "export", "path": str(simple_docx),
-            "source_sha256": simple["document"]["sha256"],
-            "manifest_digest": simple["document"]["manifest_digest"],
-            "output_dir": str(docx_output),
-            "output_profile": "docx.simple-main-text-to-txt.v1",
-            "accepted_loss_policy": "docx-to-plain-text.v1",
-            "decisions": [{"id": simple["findings"][0]["id"], "action": "redact"}],
-        })
+        saved = request(executable, v2_snapshot(
+            "export", simple_docx.name, simple_raw,
+            source_sha256=simple["document"]["sha256"],
+            manifest_digest=simple["document"]["manifest_digest"],
+            output_dir=str(docx_output),
+            output_profile="docx.simple-main-text-to-txt.v1",
+            decisions=[{"id": simple["findings"][0]["id"], "action": "redact"}],
+        ))
         if not saved.get("ok") or saved["output"]["check"]["status"] != "passed" \
                 or saved["output"]["check"]["reopened"] is not True:
             raise AssertionError("Minimal DOCX output was not verified")
