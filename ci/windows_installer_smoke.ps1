@@ -293,6 +293,24 @@ function Assert-NeitraProcessCleanup([string]$installDir, [scriptblock]$cleanupA
     }
 }
 
+function Invoke-NeitraGuardedCleanup(
+    [scriptblock]$processGate,
+    [scriptblock]$uninstallerAction = $null,
+    [scriptblock]$shortcutDeletionAction = $null,
+    [scriptblock]$installDirectoryDeletionAction = $null,
+    [scriptblock]$registryRemovalAction = $null
+) {
+    # Do not invoke any destructive callback unless the process gate completes.
+    if ($null -eq $processGate) {
+        throw 'A process cleanup gate is required before destructive cleanup.'
+    }
+    & $processGate
+    if ($null -ne $uninstallerAction) { & $uninstallerAction }
+    if ($null -ne $shortcutDeletionAction) { & $shortcutDeletionAction }
+    if ($null -ne $installDirectoryDeletionAction) { & $installDirectoryDeletionAction }
+    if ($null -ne $registryRemovalAction) { & $registryRemovalAction }
+}
+
 function Invoke-NeitraInstallerProcess([string]$filePath, [string]$action, [int]$timeoutSeconds, [string[]]$additionalArguments = @()) {
     $arguments = @('/S') + @($additionalArguments)
     $process = Start-Process -FilePath $filePath -ArgumentList $arguments -PassThru
@@ -451,34 +469,97 @@ function Invoke-NeitraProcessCleanupFaultTests {
         Write-Host "PASS: $mode retains PID and fails after 40 bounded polls."
     }
 
-    $script:trackedProcesses = @{}
-    $gateThrew = $false
-    $uninstallCalled = $false
-    $removeItemCalled = $false
+    $script:cleanupActionCalls = @{
+        Uninstaller = 0
+        ShortcutDeletion = 0
+        InstallDirectoryDeletion = 0
+        RegistryRemoval = 0
+    }
     $failCleanup = { param($installDir) throw 'injected cleanup failure' }
-    try {
+    $processGate = {
         Assert-NeitraProcessCleanup $env:TEMP $failCleanup
-        $uninstallCalled = $true
-        $removeItemCalled = $true
+    }.GetNewClosure()
+    $uninstallerAction = { $script:cleanupActionCalls['Uninstaller'] = $script:cleanupActionCalls['Uninstaller'] + 1 }
+    $shortcutDeletionAction = { $script:cleanupActionCalls['ShortcutDeletion'] = $script:cleanupActionCalls['ShortcutDeletion'] + 1 }
+    $installDirectoryDeletionAction = { $script:cleanupActionCalls['InstallDirectoryDeletion'] = $script:cleanupActionCalls['InstallDirectoryDeletion'] + 1 }
+    $registryRemovalAction = { $script:cleanupActionCalls['RegistryRemoval'] = $script:cleanupActionCalls['RegistryRemoval'] + 1 }
+    $faultActions = @{
+        uninstallerAction = $uninstallerAction
+        shortcutDeletionAction = $shortcutDeletionAction
+        installDirectoryDeletionAction = $installDirectoryDeletionAction
+        registryRemovalAction = $registryRemovalAction
+    }
+    $gateThrew = $false
+    try {
+        Invoke-NeitraGuardedCleanup -processGate $processGate @faultActions
     } catch {
         $gateThrew = $_.Exception.Message -like 'Refusing to run uninstall or delete*'
     }
-    if (-not $gateThrew -or $uninstallCalled -or $removeItemCalled) {
-        throw 'Cleanup failure gate did not block downstream uninstall and Remove-Item operations.'
+    $actionsCalled = @($script:cleanupActionCalls.Values | Where-Object { $_ -ne 0 })
+    if (-not $gateThrew -or $actionsCalled.Count -ne 0) {
+        throw 'The shared cleanup orchestration did not block every destructive callback after a process-gate failure.'
     }
 
-    $source = [IO.File]::ReadAllText($PSCommandPath) -replace "`r`n?", "`n"
-    $finallyStart = $source.LastIndexOf("`nfinally {`n    if ([string]::IsNullOrWhiteSpace(`$installDir))", [StringComparison]::Ordinal)
+    $source = [IO.File]::ReadAllText($PSCommandPath).Replace([string][char]13, '')
+    $newline = [string][char]10
+    $finallyMarker = $newline + 'finally {' + $newline + '    if ([string]::IsNullOrWhiteSpace($installDir))'
+    $finallyStart = $source.LastIndexOf($finallyMarker, [StringComparison]::Ordinal)
     if ($finallyStart -lt 0) {
         throw 'Static cleanup ordering check could not locate finally.'
     }
-    $gateIndex = $source.IndexOf('Assert-NeitraProcessCleanup $installDir', $finallyStart)
-    $uninstallIndex = $source.IndexOf('Invoke-NeitraInstallerProcess $uninstaller', $finallyStart)
-    $removeIndex = $source.IndexOf('Remove-Item -LiteralPath $canonicalInstallDir', $finallyStart)
-    if ($gateIndex -lt $finallyStart -or $uninstallIndex -lt $gateIndex -or $removeIndex -lt $gateIndex) {
-        throw 'Static cleanup ordering check failed: process gate must precede uninstall and directory deletion.'
+
+    $guardedStart = $source.IndexOf('function Invoke-NeitraGuardedCleanup(', [StringComparison]::Ordinal)
+    $guardedEnd = $source.IndexOf('function Invoke-NeitraInstallerProcess(', $guardedStart, [StringComparison]::Ordinal)
+    if ($guardedStart -lt 0 -or $guardedEnd -le $guardedStart) {
+        throw 'Static cleanup ordering check could not locate the shared orchestration function.'
     }
-    Write-Host 'PASS: failed process cleanup gate blocks uninstall and Remove-Item.'
+    $guardedBody = $source.Substring($guardedStart, $guardedEnd - $guardedStart)
+    $dispatchIndices = @(
+        $guardedBody.IndexOf('& $processGate', [StringComparison]::Ordinal),
+        $guardedBody.IndexOf('& $uninstallerAction', [StringComparison]::Ordinal),
+        $guardedBody.IndexOf('& $shortcutDeletionAction', [StringComparison]::Ordinal),
+        $guardedBody.IndexOf('& $installDirectoryDeletionAction', [StringComparison]::Ordinal),
+        $guardedBody.IndexOf('& $registryRemovalAction', [StringComparison]::Ordinal)
+    )
+    for ($index = 0; $index -lt $dispatchIndices.Count; $index++) {
+        if ($dispatchIndices[$index] -lt 0 -or
+            ($index -gt 0 -and $dispatchIndices[$index] -le $dispatchIndices[$index - 1])) {
+            throw 'Static cleanup ordering check failed: the shared process gate must precede each destructive callback.'
+        }
+    }
+
+    $finallyCleanup = $source.Substring($finallyStart)
+    $uninstallerActionStart = $finallyCleanup.IndexOf('$uninstallerAction = {', [StringComparison]::Ordinal)
+    $shortcutActionStart = $finallyCleanup.IndexOf('$shortcutDeletionAction = {', [StringComparison]::Ordinal)
+    $directoryActionStart = $finallyCleanup.IndexOf('$installDirectoryDeletionAction = {', [StringComparison]::Ordinal)
+    $registryActionStart = $finallyCleanup.IndexOf('$registryRemovalAction = {', [StringComparison]::Ordinal)
+    $guardedCall = $finallyCleanup.IndexOf('Invoke-NeitraGuardedCleanup -processGate', [StringComparison]::Ordinal)
+    $uninstallerCall = $finallyCleanup.IndexOf('Invoke-NeitraInstallerProcess $uninstaller', [StringComparison]::Ordinal)
+    $shortcutDelete = $finallyCleanup.IndexOf('Remove-Item -LiteralPath $shortcut.FullName', [StringComparison]::Ordinal)
+    $directoryDelete = $finallyCleanup.IndexOf('Remove-Item -LiteralPath $canonicalInstallDir', [StringComparison]::Ordinal)
+    $registryDelete = $finallyCleanup.IndexOf('Remove-Item -LiteralPath ([string]$entry.PSPath)', [StringComparison]::Ordinal)
+    $cleanupActionKeys = @(
+        'uninstallerAction = $uninstallerAction',
+        'shortcutDeletionAction = $shortcutDeletionAction',
+        'installDirectoryDeletionAction = $installDirectoryDeletionAction',
+        'registryRemovalAction = $registryRemovalAction'
+    )
+    if ($uninstallerActionStart -lt 0 -or $shortcutActionStart -le $uninstallerActionStart -or
+        $directoryActionStart -le $shortcutActionStart -or $registryActionStart -le $directoryActionStart -or
+        $guardedCall -le $registryActionStart -or
+        $uninstallerCall -lt $uninstallerActionStart -or $uninstallerCall -ge $shortcutActionStart -or
+        $shortcutDelete -lt $shortcutActionStart -or $shortcutDelete -ge $directoryActionStart -or
+        $directoryDelete -lt $directoryActionStart -or $directoryDelete -ge $registryActionStart -or
+        $registryDelete -lt $registryActionStart -or $registryDelete -ge $guardedCall -or
+        -not $finallyCleanup.Contains('Assert-NeitraProcessCleanup $installDir')) {
+        throw 'Static cleanup ordering check failed: production destructive operations must be supplied as callbacks behind the process gate.'
+    }
+    foreach ($key in $cleanupActionKeys) {
+        if (-not $finallyCleanup.Contains($key)) {
+            throw "Static cleanup ordering check failed: production did not pass callback '$key' to the shared orchestration."
+        }
+    }
+    Write-Host 'PASS: failed process cleanup gate blocks uninstaller, shortcut, directory and registry removal callbacks.'
 }
 
 if ($RunProcessCleanupFaultTests) {
@@ -590,31 +671,35 @@ finally {
     }
 
     if (-not [string]::IsNullOrWhiteSpace($installDir)) {
-        # This gate must complete before either uninstaller or partial-directory cleanup.
-        Assert-NeitraProcessCleanup $installDir
-
         $uninstaller = Join-Path $installDir 'uninstall.exe'
+        $uninstallerAction = $null
+        $shortcutDeletionAction = $null
+        $installDirectoryDeletionAction = $null
+        $registryRemovalAction = $null
+
         if (Test-Path -LiteralPath $uninstaller -PathType Leaf) {
-            $removeExitCode = Invoke-NeitraInstallerProcess $uninstaller 'Silent NSIS uninstallation' 120
-            if ($removeExitCode -ne 0) {
-                throw "Silent NSIS uninstallation failed with exit code $removeExitCode."
-            }
-            for ($attempt = 0; $attempt -lt 30; $attempt++) {
-                if (@(Get-NeitraInstallEntries).Count -eq 0 -and
-                    -not (Test-Path -LiteralPath (Join-Path $installDir 'neitra.exe')) -and
-                    -not (Test-Path -LiteralPath (Join-Path $installDir 'neitra-engine.exe')) -and
-                    @(Get-NeitraShortcuts).Count -eq 0) {
-                    break
+            $uninstallerAction = {
+                $removeExitCode = Invoke-NeitraInstallerProcess $uninstaller 'Silent NSIS uninstallation' 120
+                if ($removeExitCode -ne 0) {
+                    throw "Silent NSIS uninstallation failed with exit code $removeExitCode."
                 }
-                Start-Sleep -Seconds 1
-            }
-            if (@(Get-NeitraInstallEntries).Count -ne 0 -or
-                (Test-Path -LiteralPath (Join-Path $installDir 'neitra.exe')) -or
-                (Test-Path -LiteralPath (Join-Path $installDir 'neitra-engine.exe')) -or
-                @(Get-NeitraShortcuts).Count -ne 0) {
-                throw 'Silent NSIS uninstallation left its registry entry, executables or shortcuts.'
-            }
-            Write-Host 'Silent NSIS uninstallation verified.'
+                for ($attempt = 0; $attempt -lt 30; $attempt++) {
+                    if (@(Get-NeitraInstallEntries).Count -eq 0 -and
+                        -not (Test-Path -LiteralPath (Join-Path $installDir 'neitra.exe')) -and
+                        -not (Test-Path -LiteralPath (Join-Path $installDir 'neitra-engine.exe')) -and
+                        @(Get-NeitraShortcuts).Count -eq 0) {
+                        break
+                    }
+                    Start-Sleep -Seconds 1
+                }
+                if (@(Get-NeitraInstallEntries).Count -ne 0 -or
+                    (Test-Path -LiteralPath (Join-Path $installDir 'neitra.exe')) -or
+                    (Test-Path -LiteralPath (Join-Path $installDir 'neitra-engine.exe')) -or
+                    @(Get-NeitraShortcuts).Count -ne 0) {
+                    throw 'Silent NSIS uninstallation left its registry entry, executables or shortcuts.'
+                }
+                Write-Host 'Silent NSIS uninstallation verified.'
+            }.GetNewClosure()
         } elseif ($installStarted -and (Test-Path -LiteralPath $installDir -PathType Container)) {
             # /D selected this unique, previously absent directory. If setup failed
             # before creating an uninstaller, only this owned directory is removed.
@@ -625,32 +710,49 @@ finally {
                 throw 'Refusing to clean a partial installation outside the unique smoke temp directory.'
             }
 
-            foreach ($shortcut in @(Get-NeitraShortcuts)) {
-                Remove-Item -LiteralPath $shortcut.FullName -Force -ErrorAction Stop
-            }
-            Remove-Item -LiteralPath $canonicalInstallDir -Recurse -Force -ErrorAction Stop
-            if (Test-Path -LiteralPath $canonicalInstallDir) {
-                throw 'The partial NSIS installation directory remains after cleanup.'
-            }
+            $shortcutDeletionAction = {
+                foreach ($shortcut in @(Get-NeitraShortcuts)) {
+                    Remove-Item -LiteralPath $shortcut.FullName -Force -ErrorAction Stop
+                }
+            }.GetNewClosure()
 
-            foreach ($entry in @(Get-NeitraInstallEntries)) {
-                if (-not $entry.PSObject.Properties['InstallLocation'] -or
-                    -not $entry.PSObject.Properties['PSPath']) {
-                    throw 'Cannot safely identify the stale uninstall entry for partial-install cleanup.'
+            $installDirectoryDeletionAction = {
+                Remove-Item -LiteralPath $canonicalInstallDir -Recurse -Force -ErrorAction Stop
+                if (Test-Path -LiteralPath $canonicalInstallDir) {
+                    throw 'The partial NSIS installation directory remains after cleanup.'
                 }
-                $entryInstallDir = ([string]$entry.InstallLocation).Trim().Trim('"')
-                if (-not [IO.Path]::IsPathFullyQualified($entryInstallDir) -or
-                    -not [string]::Equals(
-                        [IO.Path]::GetFullPath($entryInstallDir),
-                        $canonicalInstallDir,
-                        [StringComparison]::OrdinalIgnoreCase
-                    )) {
-                    throw 'Refusing to remove an uninstall entry that does not point to the isolated smoke directory.'
+            }.GetNewClosure()
+
+            $registryRemovalAction = {
+                foreach ($entry in @(Get-NeitraInstallEntries)) {
+                    if (-not $entry.PSObject.Properties['InstallLocation'] -or
+                        -not $entry.PSObject.Properties['PSPath']) {
+                        throw 'Cannot safely identify the stale uninstall entry for partial-install cleanup.'
+                    }
+                    $entryInstallDir = ([string]$entry.InstallLocation).Trim().Trim('"')
+                    if (-not [IO.Path]::IsPathFullyQualified($entryInstallDir) -or
+                        -not [string]::Equals(
+                            [IO.Path]::GetFullPath($entryInstallDir),
+                            $canonicalInstallDir,
+                            [StringComparison]::OrdinalIgnoreCase
+                        )) {
+                        throw 'Refusing to remove an uninstall entry that does not point to the isolated smoke directory.'
+                    }
+                    Remove-Item -LiteralPath ([string]$entry.PSPath) -Recurse -Force -ErrorAction Stop
                 }
-                Remove-Item -LiteralPath ([string]$entry.PSPath) -Recurse -Force -ErrorAction Stop
-            }
-            Write-Host "Removed partial NSIS installation at $canonicalInstallDir."
+                Write-Host "Removed partial NSIS installation at $canonicalInstallDir."
+            }.GetNewClosure()
         }
+
+        $cleanupActions = @{
+            uninstallerAction = $uninstallerAction
+            shortcutDeletionAction = $shortcutDeletionAction
+            installDirectoryDeletionAction = $installDirectoryDeletionAction
+            registryRemovalAction = $registryRemovalAction
+        }
+        Invoke-NeitraGuardedCleanup -processGate {
+            Assert-NeitraProcessCleanup $installDir
+        } @cleanupActions
 
         if (@(Get-NeitraInstallEntries).Count -ne 0) {
             throw 'An application uninstall entry remains after cleanup.'
