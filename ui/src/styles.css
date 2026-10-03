@@ -233,6 +233,8 @@ h1 { font-size: 27px; line-height: 1.2; letter-spacing: -.9px; margin: 9px 0 7px
 .startup-error p { max-width: 390px; margin: 0 0 8px; color: var(--muted); line-height: 1.7; font-size: 13px; }
 .startup-error button { min-height: 40px; padding: 0 17px; border: 0; border-radius: 10px; background: var(--violet); color: #fff; font-weight: 700; }
 .startup-error-mark { display: grid; place-items: center; border-radius: 22px; background: linear-gradient(145deg, #8178e5, #43377c); color: #fff; font-size: 35px; font-weight: 600; box-shadow: 0 12px 30px rgba(70, 56, 135, .22); }
+:root[data-theme='dark'] .brand-logo { display: none; }
+:root[data-theme='dark'] .brand-mark { display: block; width: 52px; height: 52px; }
 @media (max-width: 1000px) { .brand-logo { display: none; } .brand-mark { display: block; } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; scroll-behavior: auto !important; transition-duration: .01ms !important; } }
 .loss-backdrop {
