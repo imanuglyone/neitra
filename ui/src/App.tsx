@@ -15,6 +15,98 @@ type TextSize = 'comfortable' | 'large' | 'largest'
 const PREVIEW_LIMIT = 1024 * 1024
 const FINDINGS_PER_PAGE = 50
 
+export interface BatchReviewPlan {
+  decisions: Record<string, Decision>
+  pendingCount: number
+  redactedCount: number
+  inheritedKeepCount: number
+  unresolvedCount: number
+}
+
+/** Apply an explicit single-card choice to exact repeated values in this file. */
+export function decideForExactValue(
+  findings: Finding[],
+  decisions: Record<string, Decision>,
+  findingId: string,
+  action: Decision,
+): Record<string, Decision> {
+  const target = findings.find(finding => finding.id === findingId)
+  if (!target) return { ...decisions }
+  const next = { ...decisions }
+  for (const finding of findings) {
+    if (finding.value === target.value) next[finding.id] = action
+  }
+  return next
+}
+
+/** Fill pending findings without overwriting choices already made by the user. */
+export function hideUnreviewedFindings(
+  findings: Finding[],
+  decisions: Record<string, Decision>,
+): BatchReviewPlan {
+  const next = { ...decisions }
+  const pendingByValue = new Map<string, Finding[]>()
+  const priorByValue = new Map<string, Set<Decision>>()
+  let pendingCount = 0
+  for (const finding of findings) {
+    const choice = decisions[finding.id]
+    if (choice) {
+      const prior = priorByValue.get(finding.value)
+      if (prior) prior.add(choice)
+      else priorByValue.set(finding.value, new Set([choice]))
+      continue
+    }
+    pendingCount += 1
+    const pending = pendingByValue.get(finding.value)
+    if (pending) pending.push(finding)
+    else pendingByValue.set(finding.value, [finding])
+  }
+
+  let redactedCount = 0
+  let inheritedKeepCount = 0
+  let unresolvedCount = 0
+  for (const [value, pending] of pendingByValue) {
+    const priorActions = priorByValue.get(value) ?? new Set<Decision>()
+    // Preserve conflicting old choices and leave their pending duplicates
+    // unresolved; the user can resolve the whole exact-value group explicitly.
+    if (priorActions.size > 1) {
+      unresolvedCount += pending.length
+      continue
+    }
+    const action: Decision = priorActions.values().next().value ?? 'redact'
+    for (const finding of pending) {
+      next[finding.id] = action
+      if (action === 'redact') redactedCount += 1
+      else inheritedKeepCount += 1
+    }
+  }
+
+  return { decisions: next, pendingCount, redactedCount, inheritedKeepCount, unresolvedCount }
+}
+
+export function ReviewBatchAction({ ready, plan, onApply }: {
+  ready: boolean; plan: BatchReviewPlan; onApply: () => void
+}) {
+  const disabled = !ready || plan.pendingCount === 0
+  return <div className="bulk-review">
+    <button type="button" className="hide-pending-button" onClick={onApply} disabled={disabled}
+      aria-describedby="hide-pending-scope">
+      <LockKeyhole size={16} /> Скрыть без решения <span>{plan.pendingCount}</span>
+    </button>
+    <p id="hide-pending-scope" className="hide-pending-scope">
+      Для всего текущего файла, включая другие страницы. Прежние решения сохраняются; точные повторы наследуют уже выбранное действие.
+    </p>
+  </div>
+}
+
+function repeatCountLabel(count: number): string {
+  const lastTwo = count % 100
+  const last = count % 10
+  if (last === 1 && lastTwo !== 11) return `${count} раз`
+  if (last >= 2 && last <= 4 && (lastTwo < 12 || lastTwo > 14)) return `${count} раза`
+  return `${count} раз`
+}
+
 function errorText(error: unknown): string {
   if (typeof error === 'string') return error
   if (error && typeof error === 'object' && 'message' in error && typeof error.message === 'string') {
@@ -153,9 +245,9 @@ export function DocumentText({ text, findings, decisions, view, activeFindingId 
   return <div className="document-text">{elements}</div>
 }
 
-export function FindingCard({ finding, decision, onDecision, onShow, active, previewAvailable }: {
+export function FindingCard({ finding, decision, onDecision, onShow, active, previewAvailable, repeatCount = 1 }: {
   finding: Finding; decision?: Decision; onDecision: (action: Decision) => void
-  onShow: () => void; active: boolean; previewAvailable: boolean
+  onShow: () => void; active: boolean; previewAvailable: boolean; repeatCount?: number
 }) {
   const index = finding.context.indexOf(finding.value)
   const context = index >= 0 ? <>
@@ -170,6 +262,9 @@ export function FindingCard({ finding, decision, onDecision, onShow, active, pre
       </div>
       <div className="finding-value">{finding.value}</div>
       <p className="finding-context">…{context}…</p>
+      {repeatCount > 1 && <p className="finding-repeat-note">
+        Это точное значение повторяется {repeatCountLabel(repeatCount)} в текущем файле. Выбор применится ко всем таким совпадениям.
+      </p>}
       <div className="finding-meta">{finding.location ? `Поле ${finding.location}` : 'Текст документа'} · символы {finding.start + 1}–{finding.end}</div>
       <button type="button" className="finding-locate" onClick={onShow} disabled={!previewAvailable}
         aria-label={`Показать в тексте: ${badgeCategory(finding.category)}, символы ${finding.start + 1}–${finding.end}`}>
@@ -201,6 +296,7 @@ export default function App() {
   const [queueTick, setQueueTick] = useState(0)
   const [globalError, setGlobalError] = useState('')
   const [pendingLossKey, setPendingLossKey] = useState<string | null>(null)
+  const [reviewNotice, setReviewNotice] = useState<{ fileKey: string; message: string } | null>(null)
   const input = useRef<HTMLInputElement>(null)
   const processing = useRef(new Set<string>())
   const seq = useRef(0)
@@ -331,6 +427,15 @@ export default function App() {
   const active = items.find(item => item.key === selected) ?? items[0]
   const findings = active?.displayFindings ?? []
   const unreviewed = findings.filter(finding => !active?.decisions[finding.id]).length
+  const repeatCounts = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const finding of findings) counts.set(finding.value, (counts.get(finding.value) ?? 0) + 1)
+    return counts
+  }, [findings])
+  const batchReviewPlan = useMemo(
+    () => hideUnreviewedFindings(findings, active?.decisions ?? {}),
+    [findings, active?.decisions],
+  )
   const showFindings = useMemo(() => findings.filter(finding =>
     filter === 'all' || (filter === 'unreviewed' ? !active?.decisions[finding.id] : finding.confidence === filter),
   ), [findings, filter, active?.decisions])
@@ -375,7 +480,20 @@ export default function App() {
 
   const decide = (id: string, action: Decision) => {
     if (!active || active.status !== 'ready') return
-    updateItem(active.key, { decisions: { ...active.decisions, [id]: action } })
+    updateItem(active.key, { decisions: decideForExactValue(findings, active.decisions, id, action) })
+    setReviewNotice(null)
+  }
+
+  const hidePendingFindings = () => {
+    if (!active || active.status !== 'ready' || !unreviewed) return
+    const plan = hideUnreviewedFindings(findings, active.decisions)
+    updateItem(active.key, { decisions: plan.decisions })
+    const summary = [
+      `Скрыто: ${plan.redactedCount}.`,
+      plan.inheritedKeepCount ? `Оставлено по прежнему решению для повторов: ${plan.inheritedKeepCount}.` : '',
+      plan.unresolvedCount ? `Остались без решения из-за противоречивых старых выборов: ${plan.unresolvedCount}.` : '',
+    ].filter(Boolean).join(' ')
+    setReviewNotice({ fileKey: active.key, message: summary })
   }
 
   const exportFile = async (lossAccepted = false) => {
@@ -489,7 +607,7 @@ export default function App() {
           </div> : <>
             <div className="queue-toolbar"><div><strong>Файлы в сеансе</strong><span>{completed} из {items.length} обработано{pending ? ` · ${pending} в очереди` : ''}</span></div><button className="button-quiet" onClick={addFiles}><Plus size={16} /> Добавить</button></div>
             <div className="file-strip" aria-label="Файлы сеанса">
-              {items.map(item => <button key={item.key} type="button" className={`file-chip ${active?.key === item.key ? 'selected' : ''}`} onClick={() => { setSelected(item.key); setFilter('all'); setView('before'); setFindingPage(0); setFocusTarget(null) }}>
+              {items.map(item => <button key={item.key} type="button" className={`file-chip ${active?.key === item.key ? 'selected' : ''}`} onClick={() => { setSelected(item.key); setFilter('all'); setView('before'); setFindingPage(0); setFocusTarget(null); setReviewNotice(null) }}>
                 <FileText size={17} /><span className="file-chip-name">{item.name}</span>
                 <span className={`status-dot ${item.blockedReason ? 'unsupported' : item.status}`} aria-label={item.blockedReason ? 'Требует внимания' : item.status} />
               </button>)}
@@ -541,10 +659,12 @@ export default function App() {
         <div className="inspector-heading"><span className="inspector-icon"><ShieldCheck size={18} /></span><div><strong>Находки</strong><small>Проверка по документу</small></div><span className="inspector-count">{findings.length}</span></div>
         {!active || !active.result ? <div className="inspector-empty"><div className="inspector-illustration"><Search size={30} strokeWidth={1.5} /></div><h2>Находки появятся здесь</h2><p>После добавления файла покажем короткие фрагменты с контекстом и сообщим о непроверенных частях.</p><div className="inspector-separator" /><strong>В текущем срезе</strong><div className="scope-row"><span className="scope-dot" /> TXT/DOCX: электронная почта и телефоны</div><div className="scope-row"><span className="scope-dot" /> XML/CSV/JSON: ФИО, адреса и реквизиты по правилам</div><div className="scope-row"><span className="scope-dot" /> Возможные совпадения для ручной проверки</div><div className="scope-row"><span className="scope-dot" /> Повторная проверка сохранённого файла</div></div> : <>
           <div className="inspector-summary"><div><strong>{findings.length - unreviewed}<span> / {findings.length}</span></strong><small>решений принято</small></div><div className="mini-track"><span style={{ width: `${findings.length ? ((findings.length - unreviewed) / findings.length) * 100 : 100}%` }} /></div></div>
+          <ReviewBatchAction ready={active.status === 'ready'} plan={batchReviewPlan} onApply={hidePendingFindings} />
+          {reviewNotice?.fileKey === active.key && <p className="batch-review-notice" role="status" aria-live="polite">{reviewNotice.message}</p>}
           <div className="filter-line" aria-label="Фильтр находок"><button className={filter === 'all' ? 'active' : ''} onClick={() => { setFilter('all'); setFindingPage(0) }}>Все</button><button className={filter === 'possible' ? 'active' : ''} onClick={() => { setFilter('possible'); setFindingPage(0) }}>Возможные</button><button className={filter === 'unreviewed' ? 'active' : ''} onClick={() => { setFilter('unreviewed'); setFindingPage(0) }}>Без решения</button></div>
           {unreviewed > 0 && <button type="button" className="next-unreviewed" onClick={nextUnreviewed}>Следующая без решения <ArrowRight size={15} /></button>}
           <div className="findings-range" aria-live="polite">{showFindings.length ? `${currentFindingPage * FINDINGS_PER_PAGE + 1}–${Math.min((currentFindingPage + 1) * FINDINGS_PER_PAGE, showFindings.length)} из ${showFindings.length} по фильтру` : '0 находок по фильтру'}</div>
-          <div className="findings-scroll">{showFindings.length ? pageFindings.map(finding => <FindingCard key={finding.id} finding={finding} decision={active.decisions[finding.id]} onDecision={action => decide(finding.id, action)} onShow={() => showInText(finding)} active={activeFindingId === finding.id} previewAvailable={active.preview !== undefined} />) : <div className="no-findings"><CheckCircle2 size={24} /><strong>{findings.length ? 'По фильтру ничего нет' : active.blockedReason ? 'Проверка неполная' : 'Совпадений не обнаружено'}</strong><p>{findings.length ? 'Выберите другой фильтр.' : active.blockedReason ? 'Есть непроверенные части. Отсутствие находок здесь не означает отсутствие данных в файле.' : 'Автоматический поиск не гарантирует отсутствие чувствительных данных. Просмотрите документ перед передачей.'}</p></div>}</div>
+          <div className="findings-scroll">{showFindings.length ? pageFindings.map(finding => <FindingCard key={finding.id} finding={finding} decision={active.decisions[finding.id]} onDecision={action => decide(finding.id, action)} onShow={() => showInText(finding)} active={activeFindingId === finding.id} previewAvailable={active.preview !== undefined} repeatCount={repeatCounts.get(finding.value) ?? 1} />) : <div className="no-findings"><CheckCircle2 size={24} /><strong>{findings.length ? 'По фильтру ничего нет' : active.blockedReason ? 'Проверка неполная' : 'Совпадений не обнаружено'}</strong><p>{findings.length ? 'Выберите другой фильтр.' : active.blockedReason ? 'Есть непроверенные части. Отсутствие находок здесь не означает отсутствие данных в файле.' : 'Автоматический поиск не гарантирует отсутствие чувствительных данных. Просмотрите документ перед передачей.'}</p></div>}</div>
           {showFindings.length > FINDINGS_PER_PAGE && <div className="findings-pager" role="group" aria-label="Страницы находок"><button type="button" onClick={() => setFindingPage(currentFindingPage - 1)} disabled={currentFindingPage === 0} aria-label="Предыдущая страница находок"><ArrowLeft size={16} /></button><span>Страница {currentFindingPage + 1} из {findingPageCount}</span><button type="button" onClick={() => setFindingPage(currentFindingPage + 1)} disabled={currentFindingPage >= findingPageCount - 1} aria-label="Следующая страница находок"><ArrowRight size={16} /></button></div>}
           <div className="inspector-foot"><Info size={16} /><span>«Уверенно» означает оценку детектора, а не гарантированную правильность. Решение требуется для всех находок.</span></div>
         </>}

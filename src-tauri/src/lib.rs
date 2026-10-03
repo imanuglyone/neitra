@@ -1486,7 +1486,7 @@ fn valid_v2_analyze_response(fields: &Map<String, Value>) -> bool {
         let Some(ids) = finding.get("span_ids").and_then(Value::as_array) else { return false };
         if ids.len() != 1 { return false; }
         let Some(span_id) = ids[0].as_str() else { return false };
-        let Some((logical_id, surface, start, end)) = span_data.get(span_id) else { return false };
+        let Some((logical_id, surface, _, _)) = span_data.get(span_id) else { return false };
         if !referenced_spans.insert(span_id.to_owned()) { return false; }
         let Some((content, text_surface, _)) = text_data.get(logical_id) else { return false };
         let Some((Some(start_byte), Some(end_byte))) = span_byte_ranges.get(span_id) else { return false };
@@ -2436,7 +2436,7 @@ mod tests {
             "declared_losses":["json-lexical-normalization.v1"]
         }});
         assert!(authorize_structured_export(&response, &request, &state).is_ok());
-        assert_eq!(registered_output_digest(&output_real, &state).as_deref(), Some(digest.as_str()));
+        assert_eq!(registered_output_digest(&output_real, &state), Ok(digest.clone()));
 
         let same_extension = output_dir.join("another.json");
         fs::write(&same_extension, bytes).expect("write unregistered same-extension file");

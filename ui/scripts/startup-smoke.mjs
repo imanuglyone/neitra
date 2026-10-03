@@ -9,7 +9,10 @@ const server = await createServer({
   appType: 'custom',
 })
 try {
-  const { default: App, DocumentText, FindingCard, structuredView } = await server.ssrLoadModule('/src/App.tsx')
+  const {
+    default: App, DocumentText, FindingCard, ReviewBatchAction, decideForExactValue,
+    hideUnreviewedFindings, structuredView,
+  } = await server.ssrLoadModule('/src/App.tsx')
   const html = renderToString(createElement(App))
   assert.match(html, /Обезличивание файлов/)
   assert.match(html, /Находки появятся здесь/)
@@ -46,9 +49,84 @@ try {
     finding, onDecision: () => {}, onShow: () => {}, active: true, previewAvailable: true,
   }))
   assert.match(cardHtml, /id="active-finding-card"[^>]*aria-current="true"[^>]*is-active/)
+
+  const candidate = (id, value, category = 'inn') => ({
+    id, category, start: 0, end: value.length, value, context: value,
+    confidence: 'possible', origin: 'visible_text', reason: 'synthetic',
+  })
+  const manyPending = Array.from({ length: 139 }, (_, index) => candidate(`bulk-${index}`, `value-${index}`))
+  const emptyChoices = {}
+  const allPendingPlan = hideUnreviewedFindings(manyPending, emptyChoices)
+  assert.equal(allPendingPlan.pendingCount, 139)
+  assert.equal(allPendingPlan.redactedCount, 139)
+  assert.equal(allPendingPlan.inheritedKeepCount, 0)
+  assert.equal(allPendingPlan.unresolvedCount, 0)
+  assert.equal(Object.keys(allPendingPlan.decisions).length, 139)
+  assert.deepEqual(emptyChoices, {})
+  assert.equal(Object.keys(allPendingPlan.decisions).every(id => allPendingPlan.decisions[id] === 'redact'), true)
+
+  const pendingKeep = candidate('pending-keep', 'same-private-value')
+  const priorKeep = candidate('prior-keep', 'same-private-value')
+  const priorRedact = candidate('prior-redact', 'redact-value')
+  const pendingRedact = candidate('pending-redact', 'redact-value')
+  const standalone = candidate('standalone', 'new-value')
+  const priorChoices = { 'prior-keep': 'keep', 'prior-redact': 'redact' }
+  const priorChoicesCopy = { ...priorChoices }
+  const preservedPlan = hideUnreviewedFindings(
+    [pendingKeep, priorKeep, priorRedact, pendingRedact, standalone], priorChoices,
+  )
+  assert.deepEqual(preservedPlan.decisions, {
+    'prior-keep': 'keep', 'pending-keep': 'keep',
+    'prior-redact': 'redact', 'pending-redact': 'redact', standalone: 'redact',
+  })
+  assert.equal(preservedPlan.inheritedKeepCount, 1)
+  assert.equal(preservedPlan.redactedCount, 2)
+  assert.equal(preservedPlan.unresolvedCount, 0)
+  assert.deepEqual(priorChoices, priorChoicesCopy)
+
+  const emptyPlan = hideUnreviewedFindings([], {})
+  assert.deepEqual(emptyPlan, {
+    decisions: {}, pendingCount: 0, redactedCount: 0, inheritedKeepCount: 0, unresolvedCount: 0,
+  })
+  const conflicting = [candidate('old-keep', 'conflict'), candidate('old-redact', 'conflict'), candidate('still-pending', 'conflict')]
+  const conflictingChoices = { 'old-keep': 'keep', 'old-redact': 'redact' }
+  const conflictPlan = hideUnreviewedFindings(conflicting, conflictingChoices)
+  assert.equal(conflictPlan.unresolvedCount, 1)
+  assert.equal(conflictPlan.decisions['still-pending'], undefined)
+  assert.deepEqual(conflictingChoices, { 'old-keep': 'keep', 'old-redact': 'redact' })
+
+  const exactRepeats = [candidate('same-a', 'exact value'), candidate('same-b', 'exact value', 'person'), candidate('similar', 'exact value ')]
+  const originalExactChoices = { similar: 'keep' }
+  const repeatedChoices = decideForExactValue(exactRepeats, originalExactChoices, 'same-a', 'redact')
+  assert.deepEqual(repeatedChoices, { similar: 'keep', 'same-a': 'redact', 'same-b': 'redact' })
+  assert.deepEqual(originalExactChoices, { similar: 'keep' })
+  assert.deepEqual(decideForExactValue(exactRepeats, originalExactChoices, 'missing', 'keep'), originalExactChoices)
+
+  const disabledBatchHtml = renderToString(createElement(ReviewBatchAction, {
+    ready: false, plan: allPendingPlan, onApply: () => {},
+  }))
+  assert.match(disabledBatchHtml, /disabled/)
+  assert.match(disabledBatchHtml, /Для всего текущего файла, включая другие страницы/)
+  const readyBatchHtml = renderToString(createElement(ReviewBatchAction, {
+    ready: true, plan: allPendingPlan, onApply: () => {},
+  }))
+  assert.doesNotMatch(readyBatchHtml, /<button[^>]*disabled/)
+  assert.match(readyBatchHtml, /Скрыть без решения <span>139<\/span>/)
+  const emptyBatchHtml = renderToString(createElement(ReviewBatchAction, {
+    ready: true, plan: emptyPlan, onApply: () => {},
+  }))
+  assert.match(emptyBatchHtml, /<button[^>]*disabled/)
+  const repeatedCardHtml = renderToString(createElement(FindingCard, {
+    finding: exactRepeats[0], repeatCount: 2, onDecision: () => {}, onShow: () => {},
+    active: false, previewAvailable: false,
+  }))
+  assert.match(repeatedCardHtml, /Выбор применится ко всем таким совпадениям/)
+
   console.log('PASS: App renders the empty initial session.')
   console.log('PASS: structured preview preserves Unicode offsets and rejects inconsistent surfaces.')
   console.log('PASS: active findings are highlighted and announced in the text and review list.')
+  console.log('PASS: batch review handles all 139 findings, preserves choices, and leaves conflicting legacy groups pending.')
+  console.log('PASS: individual choices apply to exact repeated values and the batch action is scoped and disabled correctly.')
 } finally {
   await server.close()
 }
