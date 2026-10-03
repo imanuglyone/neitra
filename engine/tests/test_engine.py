@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import patch
 
 from neitra_engine.core import handle
+from neitra_engine.sidecar import MAX_REQUEST_FRAME
 
 
 class EngineTests(unittest.TestCase):
@@ -188,7 +189,7 @@ class EngineTests(unittest.TestCase):
         self.assertTrue(json.loads(proc.stdout[4:])["ok"])
         self.assertFalse(proc.stderr)
         too_large = subprocess.run([sys.executable, "-m", "neitra_engine.sidecar"],
-                                   input=struct.pack(">I", 8 * 1024 * 1024 + 1),
+                                   input=struct.pack(">I", MAX_REQUEST_FRAME + 1),
                                    stdout=subprocess.PIPE, check=True)
         self.assertEqual(json.loads(too_large.stdout[4:])["error"]["code"], "FRAME_TOO_LARGE")
         self.assertEqual(handle({"v": 2, "op": "analyze", "path": str(self.source)})
