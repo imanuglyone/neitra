@@ -2,7 +2,7 @@ name: Windows build verification
 
 on:
   push:
-    branches: [main]
+    branches: [main, "fix/installer-smoke-cim-fail-closed"]
     paths:
       - ".github/workflows/windows-build.yml"
       - "ci/**"
@@ -92,6 +92,10 @@ jobs:
           path: src-tauri/Cargo.lock
           if-no-files-found: warn
           retention-days: 7
+
+      - name: Test installer cleanup fail-closed behavior
+        shell: pwsh
+        run: .\ci\windows_installer_smoke.ps1 -RunProcessCleanupFaultTests
 
       - name: Verify installed NSIS package
         shell: pwsh
