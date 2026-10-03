@@ -394,7 +394,7 @@ export default function App() {
       onDrop={event => { if (!desktop) { event.preventDefault(); setDragging(false); addBrowserFiles(event.dataTransfer.files) } }}>
       <input ref={input} type="file" accept=".txt,text/plain" multiple hidden onChange={event => { if (event.target.files) addBrowserFiles(event.target.files); event.target.value = '' }} />
       <aside className="sidebar">
-        <div className="brand"><img className="brand-logo" src="/neitra-logo.svg" alt="Нейтра — обезличивание данных" /><img className="brand-mark" src="/neitra-mark.svg" alt="Нейтра" /></div>
+        <div className="brand"><img className="brand-logo" src="./neitra-logo.svg" alt="Нейтра — обезличивание данных" /><img className="brand-mark" src="/neitra-mark.svg" alt="Нейтра" /></div>
         <div className="nav-group-label">РАБОЧЕЕ ПРОСТРАНСТВО</div>
         <nav aria-label="Основная навигация" className="navigation">
           <button className={page === 'work' ? 'nav-item active' : 'nav-item'} onClick={() => setPage('work')}><FileText size={18} /> Обработка <ChevronRight className="nav-chevron" size={15} /></button>
