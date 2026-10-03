@@ -19,6 +19,15 @@ export const chooseOutputDirectory = async (): Promise<string | null> => {
   return invoke<string | null>('select_output_dir')
 }
 
+export const confirmDocxLoss = async (
+  sourcePath: string,
+  sourceSha256: string,
+  manifestDigest: string,
+): Promise<boolean> => {
+  if (!desktop) return false
+  return invoke<boolean>('confirm_docx_loss', { sourcePath, sourceSha256, manifestDigest })
+}
+
 export const readPreview = async (path: string): Promise<{ text: string; sha256: string }> =>
   invoke<{ text: string; sha256: string }>('read_preview', { path })
 

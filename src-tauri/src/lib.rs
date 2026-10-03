@@ -11,7 +11,7 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, State};
-use tauri_plugin_dialog::{DialogExt, FilePath};
+use tauri_plugin_dialog::{DialogExt, FilePath, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_shell::{process::CommandEvent, ShellExt};
 use tokio::{sync::Mutex as AsyncMutex, time::Instant};
 
@@ -22,8 +22,8 @@ const ENGINE_TIMEOUT: Duration = Duration::from_secs(60);
 const DOCX_INVENTORY_PROFILE: &str = "docx.inventory-only.v1";
 const DOCX_OUTPUT_PROFILE: &str = "docx.simple-main-text-to-txt.v1";
 const DOCX_LOSS_POLICY: &str = "docx-to-plain-text.v1";
-// Only the exact, loss-confirmed DOCX-to-TXT profile is allowed. The engine
-// independently rejects every uninspected ZIP part or unverified output.
+// Rust grants the loss policy only after a native, one-use confirmation.
+// The engine independently rejects every uninspected ZIP part or unverified output.
 const DOCX_EXPORT_ENABLED: bool = true;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -43,12 +43,20 @@ struct AnalyzedDocx {
     parts: HashMap<String, ExpectedPart>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct DocxLossConsent {
+    source_sha256: String,
+    manifest_digest: String,
+    output_dir: PathBuf,
+}
+
 #[derive(Default)]
 struct BridgeState {
     selected_files: Mutex<HashSet<PathBuf>>,
     selected_output_dir: Mutex<Option<PathBuf>>,
     verified_outputs: Mutex<HashMap<PathBuf, String>>,
     analyzed_docx: Mutex<HashMap<PathBuf, AnalyzedDocx>>,
+    docx_loss_consents: Mutex<HashMap<PathBuf, DocxLossConsent>>,
     engine_queue: AsyncMutex<()>,
 }
 
@@ -195,8 +203,137 @@ async fn select_output_dir(
             .map_err(|_| "Список результатов недоступен.".to_owned())?
             .clear();
     }
+    // Selecting a destination again revokes any pending loss consent.
+    state
+        .docx_loss_consents
+        .lock()
+        .map_err(|_| "Согласие на потерю оформления недоступно.".to_owned())?
+        .clear();
     *selected = Some(real);
     Ok(Some(display))
+}
+
+#[tauri::command]
+async fn confirm_docx_loss(
+    app: AppHandle,
+    state: State<'_, BridgeState>,
+    source_path: String,
+    source_sha256: String,
+    manifest_digest: String,
+) -> Result<bool, String> {
+    if !is_hex_sha256(&source_sha256) || !is_hex_sha256(&manifest_digest) {
+        return Err("Сначала повторно проверьте выбранный DOCX.".to_owned());
+    }
+    let real = selected_path(&source_path, &state).map_err(str::to_owned)?;
+    if !has_extension(&real, "docx") {
+        return Err("Подтверждение доступно только для выбранного DOCX.".to_owned());
+    }
+
+    // A new dialog replaces any unconsumed acceptance for this source.
+    state
+        .docx_loss_consents
+        .lock()
+        .map_err(|_| "Согласие на потерю оформления недоступно.".to_owned())?
+        .remove(&real);
+
+    let analysis = state
+        .analyzed_docx
+        .lock()
+        .map_err(|_| "Состояние анализа недоступно.".to_owned())?
+        .get(&real)
+        .cloned()
+        .ok_or_else(|| "Сначала повторно проверьте выбранный DOCX.".to_owned())?;
+    if !analysis.export_allowed
+        || analysis.source_sha256 != source_sha256
+        || analysis.manifest_digest != manifest_digest
+    {
+        return Err("Анализ DOCX изменился. Проверьте файл заново.".to_owned());
+    }
+    let output_dir = {
+        let selected = state
+            .selected_output_dir
+            .lock()
+            .map_err(|_| "Папка сохранения недоступна.".to_owned())?;
+        let path = selected
+            .as_ref()
+            .ok_or_else(|| "Сначала выберите папку сохранения.".to_owned())?;
+        let canonical = path
+            .canonicalize()
+            .map_err(|_| "Папка сохранения недоступна.".to_owned())?;
+        if !canonical.is_dir() || canonical != *path {
+            return Err("Сначала выберите существующую папку сохранения.".to_owned());
+        }
+        canonical
+    };
+    let canonical_source = path_string(&real).map_err(str::to_owned)?;
+
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .message("Этот профиль сохраняет только текст DOCX в TXT. Оформление, стили и редактирование как документ Word теряются. Исходный DOCX останется без изменений. Продолжить экспорт?")
+        .kind(MessageDialogKind::Warning)
+        .title("Подтверждение потери оформления")
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "Продолжить экспорт".to_owned(),
+            "Отмена".to_owned(),
+        ))
+        .show(move |accepted| {
+            let _ = sender.send(accepted);
+        });
+    let accepted = receiver
+        .await
+        .map_err(|_| "Не удалось получить ответ системного диалога.".to_owned())?;
+    if !accepted {
+        return Ok(false);
+    }
+
+    let current_source = selected_path(&canonical_source, &state).map_err(str::to_owned)?;
+    if current_source != real {
+        return Err("Выбранный DOCX изменился. Проверьте файл заново.".to_owned());
+    }
+    // Hold the analyzed record until the consent is stored so reanalysis cannot
+    // race the native dialog and mint a token for an older result.
+    let analyses = state
+        .analyzed_docx
+        .lock()
+        .map_err(|_| "Состояние анализа недоступно.".to_owned())?;
+    let current_analysis = analyses
+        .get(&real)
+        .ok_or_else(|| "Сначала повторно проверьте выбранный DOCX.".to_owned())?;
+    if !current_analysis.export_allowed
+        || current_analysis.source_sha256 != source_sha256
+        || current_analysis.manifest_digest != manifest_digest
+    {
+        return Err("Анализ DOCX изменился. Проверьте файл заново.".to_owned());
+    }
+    let selected = state
+        .selected_output_dir
+        .lock()
+        .map_err(|_| "Папка сохранения недоступна.".to_owned())?;
+    let canonical_output_dir = output_dir
+        .canonicalize()
+        .map_err(|_| "Папка сохранения недоступна.".to_owned())?;
+    if selected.as_ref() != Some(&output_dir)
+        || !canonical_output_dir.is_dir()
+        || canonical_output_dir != output_dir
+    {
+        return Err("Папка сохранения изменилась. Выберите её и подтвердите экспорт заново.".to_owned());
+    }
+    let mut consents = state
+        .docx_loss_consents
+        .lock()
+        .map_err(|_| "Согласие на потерю оформления недоступно.".to_owned())?;
+    if consents.len() >= 128 && !consents.contains_key(&real) {
+        consents.clear();
+    }
+    consents.insert(
+        real,
+        DocxLossConsent {
+            source_sha256,
+            manifest_digest,
+            output_dir,
+        },
+    );
+    Ok(true)
 }
 
 #[tauri::command]
@@ -281,6 +418,50 @@ fn verify_output_bytes(path: &Path) -> Result<String, &'static str> {
         return Err("OUTPUT_TEXT_INVALID");
     }
     Ok(format!("{:x}", Sha256::digest(&bytes)))
+}
+
+fn consume_docx_loss_consent(
+    source_path: &Path,
+    source_sha256: &str,
+    manifest_digest: &str,
+    output_dir: &Path,
+    state: &BridgeState,
+) -> Result<(), &'static str> {
+    // Keep the destination lock while removing the token, matching the lock
+    // order used when a folder selection revokes pending consent.
+    let selected_dir = state
+        .selected_output_dir
+        .lock()
+        .map_err(|_| "LOSS_CONFIRMATION_REQUIRED")?;
+    let mut consents = state
+        .docx_loss_consents
+        .lock()
+        .map_err(|_| "LOSS_CONFIRMATION_REQUIRED")?;
+    let consent = consents
+        .remove(source_path)
+        .ok_or("LOSS_CONFIRMATION_REQUIRED")?;
+    if selected_dir.as_deref() != Some(output_dir)
+        || consent.source_sha256 != source_sha256
+        || consent.manifest_digest != manifest_digest
+        || consent.output_dir.as_path() != output_dir
+    {
+        return Err("LOSS_CONFIRMATION_REQUIRED");
+    }
+    Ok(())
+}
+
+fn invalidate_docx_analysis(path: &Path, state: &BridgeState) -> Result<(), &'static str> {
+    state
+        .analyzed_docx
+        .lock()
+        .map_err(|_| "ANALYSIS_STATE_UNAVAILABLE")?
+        .remove(path);
+    state
+        .docx_loss_consents
+        .lock()
+        .map_err(|_| "CONSENT_STATE_UNAVAILABLE")?
+        .remove(path);
+    Ok(())
 }
 
 fn authorize_export(response: &Value, request: &Value, state: &BridgeState) -> Result<(), Value> {
@@ -792,7 +973,7 @@ fn validate_v2_request(object: &mut Map<String, Value>, state: &BridgeState) -> 
     let error = |code, message| safe_error_version(2, code, message);
     let operation = match object.get("op").and_then(Value::as_str) {
         Some("analyze") if exact_keys(object, &["v", "op", "path"]) => "analyze",
-        Some("export") if exact_keys(object, &["v", "op", "path", "source_sha256", "manifest_digest", "output_dir", "output_profile", "accepted_loss_policy", "decisions"]) => "export",
+        Some("export") if exact_keys(object, &["v", "op", "path", "source_sha256", "manifest_digest", "output_dir", "output_profile", "decisions"]) => "export",
         Some("analyze" | "export") => return Err(error("INVALID_REQUEST", "Некорректные поля запроса.")),
         _ => return Err(error("INVALID_REQUEST", "Операция не поддерживается.")),
     };
@@ -814,7 +995,6 @@ fn validate_v2_request(object: &mut Map<String, Value>, state: &BridgeState) -> 
         if !object.get("source_sha256").and_then(Value::as_str).is_some_and(is_hex_sha256)
             || !object.get("manifest_digest").and_then(Value::as_str).is_some_and(is_hex_sha256)
             || object.get("output_profile").and_then(Value::as_str) != Some(DOCX_OUTPUT_PROFILE)
-            || object.get("accepted_loss_policy").and_then(Value::as_str) != Some(DOCX_LOSS_POLICY)
         {
             return Err(error("INVALID_REQUEST", "Некорректный профиль экспорта или отпечаток."));
         }
@@ -1071,15 +1251,31 @@ async fn engine_request(
     let _single_job = state.engine_queue.lock().await;
     let v2_analyze = request.get("v") == Some(&json!(2))
         && request.get("op").and_then(Value::as_str) == Some("analyze");
+    let v2_export = request.get("v") == Some(&json!(2))
+        && request.get("op").and_then(Value::as_str) == Some("export");
     if v2_analyze {
         if let Some(path) = request.get("path").and_then(Value::as_str) {
             if let Ok(real) = Path::new(path).canonicalize() {
-                match state.analyzed_docx.lock() {
-                    Ok(mut analyses) => { analyses.remove(&real); }
-                    Err(_) => return Ok(safe_error_version(2, "ANALYSIS_STATE_UNAVAILABLE", "Состояние анализа недоступно.")),
+                if let Err(code) = invalidate_docx_analysis(&real, &state) {
+                    return Ok(safe_error_version(2, code, "Состояние анализа или согласия недоступно."));
                 }
             }
         }
+    }
+    if v2_export {
+        let source_path = Path::new(request.get("path").and_then(Value::as_str).unwrap_or_default());
+        let source_sha256 = request.get("source_sha256").and_then(Value::as_str).unwrap_or_default();
+        let manifest_digest = request.get("manifest_digest").and_then(Value::as_str).unwrap_or_default();
+        let output_dir = Path::new(request.get("output_dir").and_then(Value::as_str).unwrap_or_default());
+        if consume_docx_loss_consent(source_path, source_sha256, manifest_digest, output_dir, &state).is_err() {
+            return Ok(safe_error_version(2, "LOSS_CONFIRMATION_REQUIRED", "Подтвердите потерю оформления в системном диалоге перед экспортом."));
+        }
+        // The sidecar's internal profile requires this marker. Only the Rust
+        // host adds it after consuming the one-use native confirmation.
+        request.as_object_mut().expect("validated request object").insert(
+            "accepted_loss_policy".into(),
+            Value::String(DOCX_LOSS_POLICY.to_owned()),
+        );
     }
     let response = send_to_sidecar(&app, &request)
         .await
@@ -1107,6 +1303,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             select_files,
             select_output_dir,
+            confirm_docx_loss,
             read_preview,
             read_verified_output,
             engine_request
@@ -1119,8 +1316,9 @@ pub fn run() {
 mod tests {
     use super::{
         analyzed_docx_from_response, authorize_export, canonical_manifest_digest,
-        decision_ids_match, valid_v2_analyze_response, verify_output_bytes,
-        v2_part_checks_match, AnalyzedDocx, BridgeState, MAX_VERIFIED_OUTPUT,
+        consume_docx_loss_consent, decision_ids_match, invalidate_docx_analysis,
+        valid_v2_analyze_response, validate_v2_request, verify_output_bytes,
+        v2_part_checks_match, AnalyzedDocx, BridgeState, DocxLossConsent, MAX_VERIFIED_OUTPUT,
     };
     use serde_json::{json, Map, Value};
     use sha2::{Digest, Sha256};
@@ -1364,6 +1562,105 @@ mod tests {
         assert!(!decision_ids_match(&analysis, Some(&json!([
             {"id":"unknown","action":"keep"}
         ]))));
+    }
+
+    fn install_docx_consent(
+        state: &BridgeState,
+        source_path: PathBuf,
+        source_sha256: &str,
+        manifest_digest: &str,
+        output_dir: PathBuf,
+    ) {
+        state.docx_loss_consents.lock().expect("consent lock").insert(
+            source_path,
+            DocxLossConsent {
+                source_sha256: source_sha256.to_owned(),
+                manifest_digest: manifest_digest.to_owned(),
+                output_dir,
+            },
+        );
+    }
+
+    #[test]
+    fn v2_renderer_request_cannot_supply_loss_policy_acceptance() {
+        let mut request = json!({
+            "v": 2,
+            "op": "export",
+            "path": "/not-used.docx",
+            "source_sha256": "a".repeat(64),
+            "manifest_digest": "b".repeat(64),
+            "output_dir": "/not-used",
+            "output_profile": "docx.simple-main-text-to-txt.v1",
+            "accepted_loss_policy": "docx-to-plain-text.v1",
+            "decisions": []
+        }).as_object().expect("request object").clone();
+
+        let error = validate_v2_request(&mut request, &BridgeState::default())
+            .expect_err("renderer acceptance marker must not be in the request schema");
+        assert_eq!(error["error"]["code"], "INVALID_REQUEST");
+    }
+
+    #[test]
+    fn v2_export_rejects_missing_loss_consent() {
+        let dir = TestDir::new();
+        let state = BridgeState::default();
+        *state.selected_output_dir.lock().expect("output dir lock") = Some(dir.0.clone());
+        let source = dir.0.join("source.docx");
+
+        assert_eq!(
+            consume_docx_loss_consent(&source, &"a".repeat(64), &"b".repeat(64), &dir.0, &state),
+            Err("LOSS_CONFIRMATION_REQUIRED"),
+        );
+    }
+
+    #[test]
+    fn v2_export_rejects_and_consumes_mismatched_loss_consent() {
+        let dir = TestDir::new();
+        let state = BridgeState::default();
+        *state.selected_output_dir.lock().expect("output dir lock") = Some(dir.0.clone());
+        let source = dir.0.join("source.docx");
+        install_docx_consent(&state, source.clone(), &"a".repeat(64), &"b".repeat(64), dir.0.clone());
+
+        assert_eq!(
+            consume_docx_loss_consent(&source, &"c".repeat(64), &"b".repeat(64), &dir.0, &state),
+            Err("LOSS_CONFIRMATION_REQUIRED"),
+        );
+        assert!(!state.docx_loss_consents.lock().expect("consent lock").contains_key(&source));
+    }
+
+    #[test]
+    fn v2_export_loss_consent_is_one_use_and_path_bound() {
+        let dir = TestDir::new();
+        let state = BridgeState::default();
+        *state.selected_output_dir.lock().expect("output dir lock") = Some(dir.0.clone());
+        let source = dir.0.join("source.docx");
+        let other_source = dir.0.join("other.docx");
+        install_docx_consent(&state, source.clone(), &"a".repeat(64), &"b".repeat(64), dir.0.clone());
+
+        assert_eq!(
+            consume_docx_loss_consent(&other_source, &"a".repeat(64), &"b".repeat(64), &dir.0, &state),
+            Err("LOSS_CONFIRMATION_REQUIRED"),
+        );
+        assert!(state.docx_loss_consents.lock().expect("consent lock").contains_key(&source));
+        assert_eq!(
+            consume_docx_loss_consent(&source, &"a".repeat(64), &"b".repeat(64), &dir.0, &state),
+            Ok(()),
+        );
+        assert_eq!(
+            consume_docx_loss_consent(&source, &"a".repeat(64), &"b".repeat(64), &dir.0, &state),
+            Err("LOSS_CONFIRMATION_REQUIRED"),
+        );
+    }
+
+    #[test]
+    fn v2_reanalysis_invalidates_pending_loss_consent() {
+        let dir = TestDir::new();
+        let state = BridgeState::default();
+        let source = dir.0.join("source.docx");
+        install_docx_consent(&state, source.clone(), &"a".repeat(64), &"b".repeat(64), dir.0.clone());
+
+        assert!(invalidate_docx_analysis(&source, &state).is_ok());
+        assert!(!state.docx_loss_consents.lock().expect("consent lock").contains_key(&source));
     }
 
     #[test]

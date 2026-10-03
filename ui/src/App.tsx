@@ -5,7 +5,7 @@ import {
   LockKeyhole, Moon, Plus, Search, Settings2, ShieldCheck, Sun, Trash2, UploadCloud, X,
 } from 'lucide-react'
 import { categoryNames, type AnalyzeResult, type AnalyzeV2, type Decision, type FileEntry, type Finding } from './types'
-import { chooseFiles, chooseOutputDirectory, demoAnalyze, desktop, engineRequest, readPreview, readVerifiedOutput } from './transport'
+import { chooseFiles, chooseOutputDirectory, confirmDocxLoss, demoAnalyze, desktop, engineRequest, readPreview, readVerifiedOutput } from './transport'
 
 type Page = 'work' | 'history' | 'settings' | 'help'
 type Filter = 'all' | 'possible' | 'certain' | 'unreviewed'
@@ -320,12 +320,23 @@ export default function App() {
     let outputDir: string | null
     try { outputDir = await chooseOutputDirectory() } catch { setGlobalError('Не удалось выбрать папку для результата.'); return }
     if (!outputDir) return
-    updateItem(active.key, { status: 'exporting' })
+    updateItem(active.key, { status: 'exporting', error: undefined })
     try {
+      if (active.result.v === 2) {
+        const confirmed = await confirmDocxLoss(
+          active.path,
+          active.result.document.sha256,
+          active.result.document.manifest_digest,
+        )
+        if (!confirmed) {
+          updateItem(active.key, { status: 'ready', error: undefined })
+          return
+        }
+      }
       const request = active.result.v === 2 ? {
         v: 2, op: 'export', path: active.path, source_sha256: active.result.document.sha256,
         manifest_digest: active.result.document.manifest_digest,
-        output_profile: 'docx.simple-main-text-to-txt.v1', accepted_loss_policy: 'docx-to-plain-text.v1',
+        output_profile: 'docx.simple-main-text-to-txt.v1',
         output_dir: outputDir,
         decisions: active.result.findings.map(finding => ({ id: finding.id, action: active.decisions[finding.id] })),
       } : {
