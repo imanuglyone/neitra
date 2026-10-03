@@ -26,6 +26,22 @@ function engineError(response: { error: { code: string; message: string } }): st
   return `${response.error.message} · ${response.error.code}`
 }
 
+function savedTheme(): Theme {
+  try {
+    return window.localStorage.getItem('neitra.theme') === 'dark' ? 'dark' : 'light'
+  } catch {
+    return 'light'
+  }
+}
+
+function persistTheme(theme: Theme): void {
+  try {
+    window.localStorage.setItem('neitra.theme', theme)
+  } catch {
+    // Theme selection still works for the current app session.
+  }
+}
+
 function fileName(path: string): string {
   return path.split(/[\\/]/).pop() || 'Документ'
 }
@@ -133,7 +149,7 @@ function FindingCard({ finding, decision, onDecision, onShow, active, previewAva
 }
 
 export default function App() {
-  const [theme, setTheme] = useState<Theme>(() => (localStorage.getItem('neitra.theme') === 'dark' ? 'dark' : 'light'))
+  const [theme, setTheme] = useState<Theme>(savedTheme)
   const [page, setPage] = useState<Page>('work')
   const [items, setItems] = useState<FileEntry[]>([])
   const [selected, setSelected] = useState<string | null>(null)
@@ -151,7 +167,7 @@ export default function App() {
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme
-    localStorage.setItem('neitra.theme', theme)
+    persistTheme(theme)
   }, [theme])
 
   const addPaths = useCallback((paths: string[]) => {
@@ -378,7 +394,7 @@ export default function App() {
       onDrop={event => { if (!desktop) { event.preventDefault(); setDragging(false); addBrowserFiles(event.dataTransfer.files) } }}>
       <input ref={input} type="file" accept=".txt,text/plain" multiple hidden onChange={event => { if (event.target.files) addBrowserFiles(event.target.files); event.target.value = '' }} />
       <aside className="sidebar">
-        <div className="brand"><span className="brand-logo"><ShieldCheck size={23} strokeWidth={2.1} /></span><span><strong>Нейтра</strong><small>Документы под контролем</small></span></div>
+        <div className="brand"><img className="brand-logo" src="/neitra-logo.svg" alt="Нейтра — обезличивание данных" /><img className="brand-mark" src="/neitra-mark.svg" alt="Нейтра" /></div>
         <div className="nav-group-label">РАБОЧЕЕ ПРОСТРАНСТВО</div>
         <nav aria-label="Основная навигация" className="navigation">
           <button className={page === 'work' ? 'nav-item active' : 'nav-item'} onClick={() => setPage('work')}><FileText size={18} /> Обработка <ChevronRight className="nav-chevron" size={15} /></button>
