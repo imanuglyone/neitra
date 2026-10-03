@@ -282,7 +282,7 @@ export default function App() {
   const findingPageCount = Math.max(1, Math.ceil(showFindings.length / FINDINGS_PER_PAGE))
   const currentFindingPage = Math.min(findingPage, findingPageCount - 1)
   const pageFindings = showFindings.slice(currentFindingPage * FINDINGS_PER_PAGE, (currentFindingPage + 1) * FINDINGS_PER_PAGE)
-  const activeFindingId = focusTarget?.fileKey === active?.key ? focusTarget.findingId : undefined
+  const activeFindingId = focusTarget && active && focusTarget.fileKey === active.key ? focusTarget.findingId : undefined
   const completed = items.filter(item => item.status === 'ready' || item.status === 'exported').length
   const pending = items.filter(item => item.status === 'queued' || item.status === 'analyzing').length
 
