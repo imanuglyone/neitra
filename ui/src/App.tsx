@@ -7,7 +7,7 @@ import {
 import { categoryNames, type AnalyzeResult, type AnalyzeV2, type AnalyzeStructured, type Decision, type FileEntry, type Finding } from './types'
 import { chooseFiles, chooseOutputDirectory, confirmDocxLoss, demoAnalyze, desktop, engineRequest, readPreview, readVerifiedOutput } from './transport'
 
-type Page = 'work' | 'history' | 'settings' | 'help'
+type Page = 'home' | 'work' | 'history' | 'settings' | 'help'
 type Filter = 'all' | 'possible' | 'certain' | 'unreviewed'
 type View = 'before' | 'after' | 'result'
 type Theme = 'light' | 'dark'
@@ -572,10 +572,11 @@ export default function App() {
       onDrop={event => { if (!desktop) { event.preventDefault(); setDragging(false); addBrowserFiles(event.dataTransfer.files) } }}>
       <input ref={input} type="file" accept=".txt,text/plain" multiple hidden onChange={event => { if (event.target.files) addBrowserFiles(event.target.files); event.target.value = '' }} />
       <aside className="sidebar">
-        <div className="brand">
+        <button type="button" className="brand brand-home" onClick={() => setPage('home')}
+          aria-label="На главную страницу" title="Главная" aria-current={page === 'home' ? 'page' : undefined}>
           <img className="brand-mark" src="/neitra-mark.svg" alt="" aria-hidden="true" />
           <span className="brand-wordmark"><strong>Нейтра</strong><small>ОБЕЗЛИЧИВАНИЕ ДАННЫХ</small></span>
-        </div>
+        </button>
         <div className="nav-group-label">РАБОЧЕЕ ПРОСТРАНСТВО</div>
         <nav aria-label="Основная навигация" className="navigation">
           <button className={page === 'work' ? 'nav-item active' : 'nav-item'} onClick={() => setPage('work')}><FileText size={18} /> Обработка <ChevronRight className="nav-chevron" size={15} /></button>
@@ -585,14 +586,14 @@ export default function App() {
         </nav>
         <div className="sidebar-spacer" />
         <div className="sidebar-note"><span className="note-icon"><LockKeyhole size={17} /></span><strong>Локальная обработка</strong><p>TXT, DOCX, XML, CSV и JSON обрабатываются на этом устройстве.</p></div>
-        <div className="sidebar-bottom"><span>Интерфейс 0.1.2</span><span className="sidebar-dot" /> <span>{desktop ? 'Настольная версия' : 'Демо интерфейса'}</span></div>
+        <div className="sidebar-bottom"><span>Интерфейс 0.1.3</span><span className="sidebar-dot" /> <span>{desktop ? 'Настольная версия' : 'Демо интерфейса'}</span></div>
       </aside>
 
       <main className="workspace">
         <header className="topbar">
           <div className="command-title">
-            <span className="command-kicker">{page === 'work' ? active ? 'ТЕКУЩИЙ ДОКУМЕНТ' : 'ЛОКАЛЬНОЕ РАБОЧЕЕ ПРОСТРАНСТВО' : 'РАБОЧЕЕ ПРОСТРАНСТВО'}</span>
-            <strong title={page === 'work' ? active?.name : undefined}>{page === 'work' ? active?.name ?? 'Обработка документов' : page === 'history' ? 'Сеанс' : page === 'settings' ? 'Настройки' : 'О программе'}</strong>
+            <span className="command-kicker">{page === 'work' ? active ? 'ТЕКУЩИЙ ДОКУМЕНТ' : 'ЛОКАЛЬНОЕ РАБОЧЕЕ ПРОСТРАНСТВО' : page === 'home' ? 'ЛОКАЛЬНОЕ РАБОЧЕЕ ПРОСТРАНСТВО' : 'РАБОЧЕЕ ПРОСТРАНСТВО'}</span>
+            <strong title={page === 'work' ? active?.name : undefined}>{page === 'work' ? active?.name ?? 'Обработка документов' : page === 'home' ? 'Главная' : page === 'history' ? 'Сеанс' : page === 'settings' ? 'Настройки' : 'О программе'}</strong>
           </div>
           <div className="topbar-actions">
             {page === 'work' && active && <span className="command-local"><LockKeyhole size={15} /> На этом устройстве</span>}
@@ -602,14 +603,17 @@ export default function App() {
 
         {globalError && <div role="alert" className="global-error"><AlertCircle size={17} />{globalError}<button onClick={() => setGlobalError('')} aria-label="Закрыть сообщение"><X size={16} /></button></div>}
 
-        {page === 'work' && <div className="work-content">
-          {items.length === 0 ? <div className="empty-stage">
+        {(page === 'work' || page === 'home') && <div className="work-content">
+          {page === 'home' || items.length === 0 ? <div className="empty-stage">
             <section className={`drop-area ${dragging ? 'drop-active' : ''}`} aria-label="Добавление документов">
               <div className="empty-intro">
                 <span className="eyebrow">ПРОВЕРКА ДОКУМЕНТОВ ОСТАЁТСЯ ЛОКАЛЬНО</span>
                 <h1>Обезличивание файлов</h1>
-                <p>{desktop ? 'Найдите личные данные, выберите, что скрыть, и сохраните проверенный результат.' : 'Перетащите TXT-файл сюда или выберите его на компьютере. Содержимое демо не отправляется.'}</p>
-                <button className="button-primary" onClick={addFiles}><FolderOpen size={18} /> Выбрать файлы</button>
+                <p>{page === 'home' && items.length > 0 ? `Файлов в текущем сеансе: ${items.length}. Продолжите проверку с того же места.` : desktop ? 'Найдите личные данные, выберите, что скрыть, и сохраните проверенный результат.' : 'Перетащите TXT-файл сюда или выберите его на компьютере. Содержимое демо не отправляется.'}</p>
+                <div className="home-actions">
+                  <button type="button" className="button-primary" onClick={page === 'home' && items.length > 0 ? () => setPage('work') : addFiles}>{page === 'home' && items.length > 0 ? <ArrowRight size={18} /> : <FolderOpen size={18} />}{page === 'home' && items.length > 0 ? 'Продолжить проверку' : 'Выбрать файлы'}</button>
+                  {page === 'home' && items.length > 0 && <button type="button" className="button-secondary" onClick={addFiles}><Plus size={18} /> Добавить файлы</button>}
+                </div>
                 <div className="drop-format"><span>Форматы</span><div className="format-chips"><span>TXT</span><span>DOCX</span><span>XML</span><span>CSV</span><span>JSON</span></div></div>
               </div>
               <div className="prism-stage">
