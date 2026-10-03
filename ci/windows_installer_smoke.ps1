@@ -478,7 +478,7 @@ function Invoke-NeitraProcessCleanupFaultTests {
     $failCleanup = { param($installDir) throw 'injected cleanup failure' }
     $processGate = {
         Assert-NeitraProcessCleanup $env:TEMP $failCleanup
-    }.GetNewClosure()
+    }
     $uninstallerAction = { $script:cleanupActionCalls['Uninstaller'] = $script:cleanupActionCalls['Uninstaller'] + 1 }
     $shortcutDeletionAction = { $script:cleanupActionCalls['ShortcutDeletion'] = $script:cleanupActionCalls['ShortcutDeletion'] + 1 }
     $installDirectoryDeletionAction = { $script:cleanupActionCalls['InstallDirectoryDeletion'] = $script:cleanupActionCalls['InstallDirectoryDeletion'] + 1 }
@@ -490,14 +490,18 @@ function Invoke-NeitraProcessCleanupFaultTests {
         registryRemovalAction = $registryRemovalAction
     }
     $gateThrew = $false
+    $gateErrorMessage = $null
     try {
         Invoke-NeitraGuardedCleanup -processGate $processGate @faultActions
     } catch {
-        $gateThrew = $_.Exception.Message -like 'Refusing to run uninstall or delete*'
+        $gateErrorMessage = $_.Exception.Message
+        $gateThrew = $gateErrorMessage -like 'Refusing to run uninstall or delete*'
     }
-    $actionsCalled = @($script:cleanupActionCalls.Values | Where-Object { $_ -ne 0 })
+    $actionsCalled = @($script:cleanupActionCalls.GetEnumerator() |
+        Where-Object { $_.Value -ne 0 } |
+        ForEach-Object { "$($_.Key)=$($_.Value)" })
     if (-not $gateThrew -or $actionsCalled.Count -ne 0) {
-        throw 'The shared cleanup orchestration did not block every destructive callback after a process-gate failure.'
+        throw "The shared cleanup orchestration did not block every destructive callback after a process-gate failure. Gate error='$gateErrorMessage'; callbacks called='$($actionsCalled -join ', ')'."
     }
 
     $source = [IO.File]::ReadAllText($PSCommandPath).Replace([string][char]13, '')
@@ -699,7 +703,7 @@ finally {
                     throw 'Silent NSIS uninstallation left its registry entry, executables or shortcuts.'
                 }
                 Write-Host 'Silent NSIS uninstallation verified.'
-            }.GetNewClosure()
+            }
         } elseif ($installStarted -and (Test-Path -LiteralPath $installDir -PathType Container)) {
             # /D selected this unique, previously absent directory. If setup failed
             # before creating an uninstaller, only this owned directory is removed.
@@ -714,14 +718,14 @@ finally {
                 foreach ($shortcut in @(Get-NeitraShortcuts)) {
                     Remove-Item -LiteralPath $shortcut.FullName -Force -ErrorAction Stop
                 }
-            }.GetNewClosure()
+            }
 
             $installDirectoryDeletionAction = {
                 Remove-Item -LiteralPath $canonicalInstallDir -Recurse -Force -ErrorAction Stop
                 if (Test-Path -LiteralPath $canonicalInstallDir) {
                     throw 'The partial NSIS installation directory remains after cleanup.'
                 }
-            }.GetNewClosure()
+            }
 
             $registryRemovalAction = {
                 foreach ($entry in @(Get-NeitraInstallEntries)) {
@@ -741,7 +745,7 @@ finally {
                     Remove-Item -LiteralPath ([string]$entry.PSPath) -Recurse -Force -ErrorAction Stop
                 }
                 Write-Host "Removed partial NSIS installation at $canonicalInstallDir."
-            }.GetNewClosure()
+            }
         }
 
         $cleanupActions = @{
