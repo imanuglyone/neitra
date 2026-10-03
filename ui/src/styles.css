@@ -12,7 +12,7 @@
   --ink-soft: #56516d;
   --muted: #87829d;
   --border: #e9e6f2;
-  --violet: #776fd4;
+  --violet: #6258bc;
   --violet-strong: #3d326e;
   --violet-wash: #eeecff;
   --green: #17765e;
@@ -82,8 +82,8 @@ button:focus-visible { outline: 3px solid var(--violet); outline-offset: 2px; }
 h1 { font-size: 27px; line-height: 1.2; letter-spacing: -.9px; margin: 9px 0 7px; }
 .page-heading p, .secondary-page > p { font-size: 12px; color: var(--muted); line-height: 1.7; margin: 0; }
 .button-primary, .button-secondary, .button-quiet { border-radius: 9px; display: inline-flex; align-items: center; justify-content: center; gap: 8px; white-space: nowrap; font-size: 12px; font-weight: 700; min-height: 39px; padding: 0 14px; }
-.button-primary { color: white; background: linear-gradient(135deg, #8178e5, #6a60ca); border: 1px solid #756bd4; box-shadow: 0 7px 17px rgba(93, 81, 186, .20); }
-.button-primary:hover:not(:disabled) { background: linear-gradient(135deg, #7167d7, #5c52b4); box-shadow: 0 10px 22px rgba(93, 81, 186, .27); transform: translateY(-1px); }
+.button-primary { color: white; background: linear-gradient(135deg, #6258bc, #564dac); border: 1px solid #5b52b0; box-shadow: 0 7px 17px rgba(93, 81, 186, .20); }
+.button-primary:hover:not(:disabled) { background: linear-gradient(135deg, #554baa, #4b429c); box-shadow: 0 10px 22px rgba(93, 81, 186, .27); transform: translateY(-1px); }
 .button-secondary { background: var(--panel); color: var(--ink); border: 1px solid var(--border); }
 .button-secondary:hover { border-color: var(--violet); color: var(--violet); }
 .button-quiet { border: none; background: transparent; color: var(--violet); }
