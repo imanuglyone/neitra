@@ -1,19 +1,34 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
 import {
   AlertCircle, ArrowLeft, ArrowRight, Check, CheckCircle2, ChevronDown, ChevronRight,
   CircleHelp, Clock3, FileCheck2, FilePlus2, FileText, FolderOpen, Info, ListFilter,
-  LockKeyhole, Moon, Plus, Search, Settings2, ShieldCheck, Sun, Trash2, X,
+  LockKeyhole, Moon, Plus, Redo2, Search, Settings2, ShieldCheck, Sun, Trash2, Undo2, X,
 } from 'lucide-react'
-import { categoryNames, type AnalyzeResult, type AnalyzeV2, type AnalyzeStructured, type Decision, type FileEntry, type Finding } from './types'
+import { categoryNames, type AnalyzeResult, type AnalyzeV2, type AnalyzeStructured, type Category, type Decision, type FileEntry, type Finding, type ReplacementMode } from './types'
+import { buildReplacementLabels } from './replacementLabels'
 import { chooseFiles, chooseOutputDirectory, confirmDocxLoss, demoAnalyze, desktop, engineRequest, readPreview, readVerifiedOutput } from './transport'
 
 type Page = 'home' | 'work' | 'history' | 'settings' | 'help'
 type Filter = 'all' | 'possible' | 'certain' | 'unreviewed'
+type CategoryFilter = Category | 'all'
 type View = 'before' | 'after' | 'result'
 type Theme = 'light' | 'dark'
 type TextSize = 'comfortable' | 'large' | 'largest'
 const PREVIEW_LIMIT = 1024 * 1024
 const FINDINGS_PER_PAGE = 50
+const MAX_DECISION_HISTORY = 50
+
+type DecisionSnapshot = Record<string, Decision>
+interface DecisionHistory {
+  past: DecisionSnapshot[]
+  future: DecisionSnapshot[]
+}
+
+function sameDecisions(left: DecisionSnapshot, right: DecisionSnapshot): boolean {
+  const leftIds = Object.keys(left)
+  if (leftIds.length !== Object.keys(right).length) return false
+  return leftIds.every(id => left[id] === right[id])
+}
 
 export interface BatchReviewPlan {
   decisions: Record<string, Decision>
@@ -84,14 +99,14 @@ export function hideUnreviewedFindings(
   return { decisions: next, pendingCount, redactedCount, inheritedKeepCount, unresolvedCount }
 }
 
-export function ReviewBatchAction({ ready, plan, onApply }: {
-  ready: boolean; plan: BatchReviewPlan; onApply: () => void
+export function ReviewBatchAction({ ready, plan, onApply, buttonRef }: {
+  ready: boolean; plan: BatchReviewPlan; onApply: () => void; buttonRef?: RefObject<HTMLButtonElement | null>
 }) {
   const disabled = !ready || plan.pendingCount === 0
   return <div className="bulk-review">
-    <button type="button" className="hide-pending-button" onClick={onApply} disabled={disabled}
+    <button ref={buttonRef} type="button" className="hide-pending-button button-secondary" onClick={onApply} disabled={disabled}
       aria-describedby="hide-pending-scope">
-      <LockKeyhole size={16} /> Скрыть без решения <span>{plan.pendingCount}</span>
+      <LockKeyhole size={16} /> Скрыть все оставшиеся <span>{plan.pendingCount}</span>
     </button>
     <p id="hide-pending-scope" className="hide-pending-scope">
       Для всего текущего файла, включая другие страницы. Прежние решения сохраняются; точные повторы наследуют уже выбранное действие.
@@ -218,8 +233,9 @@ export function structuredView(result: AnalyzeStructured): { preview: string; fi
   return { preview, findings }
 }
 
-export function DocumentText({ text, findings, decisions, view, activeFindingId }: {
+export function DocumentText({ text, findings, decisions, view, activeFindingId, replacementMode = 'labels.v1', replacementLabels }: {
   text: string; findings: Finding[]; decisions: Record<string, Decision>; view: View; activeFindingId?: string
+  replacementMode?: ReplacementMode; replacementLabels?: ReadonlyMap<string, string>
 }) {
   const chars = Array.from(text)
   const elements: ReactNode[] = []
@@ -237,7 +253,7 @@ export function DocumentText({ text, findings, decisions, view, activeFindingId 
         className={`text-mark ${finding.id === activeFindingId ? 'mark-active ' : ''}${decision === 'redact' ? 'mark-redact' : decision === 'keep' ? 'mark-keep' : 'mark-pending'}`}
         title={`${badgeCategory(finding.category)} · ${decision === 'redact' ? 'скрыть' : decision === 'keep' ? 'оставить' : 'решение не принято'}`}
         aria-current={finding.id === activeFindingId ? 'true' : undefined}
-      >{replacement ? '[СКРЫТО]' : chars.slice(finding.start, finding.end).join('')}</mark>,
+      >{replacement ? replacementMode === 'labels.v1' ? replacementLabels?.get(finding.id) ?? '[СКРЫТО]' : '[СКРЫТО]' : chars.slice(finding.start, finding.end).join('')}</mark>,
     )
     cursor = finding.end
   }
@@ -289,17 +305,27 @@ export default function App() {
   const [items, setItems] = useState<FileEntry[]>([])
   const [selected, setSelected] = useState<string | null>(null)
   const [filter, setFilter] = useState<Filter>('all')
+  const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>('all')
+  const [searchQuery, setSearchQuery] = useState('')
   const [view, setView] = useState<View>('before')
+  const [replacementMode, setReplacementMode] = useState<ReplacementMode>('labels.v1')
   const [findingPage, setFindingPage] = useState(0)
   const [focusTarget, setFocusTarget] = useState<{ fileKey: string; findingId: string } | null>(null)
   const [dragging, setDragging] = useState(false)
   const [queueTick, setQueueTick] = useState(0)
   const [globalError, setGlobalError] = useState('')
   const [pendingLossKey, setPendingLossKey] = useState<string | null>(null)
+  const [pendingBatchReview, setPendingBatchReview] = useState<{ fileKey: string; pendingCount: number } | null>(null)
   const [reviewNotice, setReviewNotice] = useState<{ fileKey: string; message: string } | null>(null)
   const input = useRef<HTMLInputElement>(null)
+  const searchInput = useRef<HTMLInputElement>(null)
+  const batchReviewTrigger = useRef<HTMLButtonElement>(null)
+  const batchReviewDialog = useRef<HTMLDivElement>(null)
+  const batchReviewCancel = useRef<HTMLButtonElement>(null)
   const processing = useRef(new Set<string>())
+  const decisionHistory = useRef(new Map<string, DecisionHistory>())
   const seq = useRef(0)
+  const [historyRevision, setHistoryRevision] = useState(0)
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme
@@ -427,6 +453,15 @@ export default function App() {
   const active = items.find(item => item.key === selected) ?? items[0]
   const findings = active?.displayFindings ?? []
   const unreviewed = findings.filter(finding => !active?.decisions[finding.id]).length
+  const sourceTexts = useMemo(() => {
+    if (active?.result?.v === 2) return active.result.texts.map(entry => entry.text)
+    if (active?.result?.v === 3) return active.result.surfaces.map(surface => surface.text)
+    return active?.preview === undefined ? [] : [active.preview]
+  }, [active?.result, active?.preview])
+  const replacementLabels = useMemo(
+    () => buildReplacementLabels(findings, sourceTexts),
+    [findings, sourceTexts],
+  )
   const repeatCounts = useMemo(() => {
     const counts = new Map<string, number>()
     for (const finding of findings) counts.set(finding.value, (counts.get(finding.value) ?? 0) + 1)
@@ -436,13 +471,25 @@ export default function App() {
     () => hideUnreviewedFindings(findings, active?.decisions ?? {}),
     [findings, active?.decisions],
   )
-  const showFindings = useMemo(() => findings.filter(finding =>
-    filter === 'all' || (filter === 'unreviewed' ? !active?.decisions[finding.id] : finding.confidence === filter),
-  ), [findings, filter, active?.decisions])
+  const normalizedSearch = searchQuery.toLocaleLowerCase()
+  const showFindings = useMemo(() => findings.filter(finding => {
+    if (filter !== 'all' && (filter === 'unreviewed' ? !!active?.decisions[finding.id] : finding.confidence !== filter)) return false
+    if (categoryFilter !== 'all' && finding.category !== categoryFilter) return false
+    if (!normalizedSearch) return true
+    const searchable = `${finding.value}\n${finding.context}\n${badgeCategory(finding.category)}\n${finding.location ?? ''}`.toLocaleLowerCase()
+    return searchable.includes(normalizedSearch)
+  }), [findings, filter, active?.decisions, categoryFilter, normalizedSearch])
   const findingPageCount = Math.max(1, Math.ceil(showFindings.length / FINDINGS_PER_PAGE))
   const currentFindingPage = Math.min(findingPage, findingPageCount - 1)
   const pageFindings = showFindings.slice(currentFindingPage * FINDINGS_PER_PAGE, (currentFindingPage + 1) * FINDINGS_PER_PAGE)
   const activeFindingId = focusTarget && active && focusTarget.fileKey === active.key ? focusTarget.findingId : undefined
+  const currentHistory = useMemo(
+    () => decisionHistory.current.get(active?.key ?? ''),
+    [active?.key, historyRevision],
+  )
+  const canUndo = active?.status === 'ready' && !!currentHistory?.past.length
+  const canRedo = active?.status === 'ready' && !!currentHistory?.future.length
+  const batchReviewOpen = !!pendingBatchReview && active?.key === pendingBatchReview.fileKey
   const completed = items.filter(item => item.status === 'ready' || item.status === 'exported').length
   const pending = items.filter(item => item.status === 'queued' || item.status === 'analyzing').length
 
@@ -472,22 +519,41 @@ export default function App() {
     if (!next) return
     const remaining = findings.filter(finding => !active.decisions[finding.id])
     setFilter('unreviewed')
+    setCategoryFilter('all')
+    setSearchQuery('')
     setFindingPage(Math.floor(remaining.findIndex(finding => finding.id === next.id) / FINDINGS_PER_PAGE))
     setView('before')
     setFocusTarget({ fileKey: active.key, findingId: next.id })
     requestAnimationFrame(() => document.getElementById('active-finding-card')?.scrollIntoView({ block: 'nearest', behavior: scrollBehavior() }))
   }
 
+  const recordDecisionChange = (fileKey: string, before: DecisionSnapshot, after: DecisionSnapshot) => {
+    if (sameDecisions(before, after)) return
+    const history = decisionHistory.current.get(fileKey) ?? { past: [], future: [] }
+    history.past.push({ ...before })
+    if (history.past.length > MAX_DECISION_HISTORY) history.past.splice(0, history.past.length - MAX_DECISION_HISTORY)
+    history.future = []
+    decisionHistory.current.set(fileKey, history)
+    setHistoryRevision(revision => revision + 1)
+    updateItem(fileKey, { decisions: after })
+  }
+
   const decide = (id: string, action: Decision) => {
     if (!active || active.status !== 'ready') return
-    updateItem(active.key, { decisions: decideForExactValue(findings, active.decisions, id, action) })
+    recordDecisionChange(active.key, active.decisions, decideForExactValue(findings, active.decisions, id, action))
     setReviewNotice(null)
   }
 
+  const requestBatchReview = () => {
+    if (!active || active.status !== 'ready' || !batchReviewPlan.pendingCount) return
+    setPendingBatchReview({ fileKey: active.key, pendingCount: batchReviewPlan.pendingCount })
+  }
+
   const hidePendingFindings = () => {
-    if (!active || active.status !== 'ready' || !unreviewed) return
+    if (!active || active.status !== 'ready' || !pendingBatchReview || pendingBatchReview.fileKey !== active.key || !unreviewed) return
     const plan = hideUnreviewedFindings(findings, active.decisions)
-    updateItem(active.key, { decisions: plan.decisions })
+    recordDecisionChange(active.key, active.decisions, plan.decisions)
+    setPendingBatchReview(null)
     const summary = [
       `Скрыто: ${plan.redactedCount}.`,
       plan.inheritedKeepCount ? `Оставлено по прежнему решению для повторов: ${plan.inheritedKeepCount}.` : '',
@@ -495,6 +561,90 @@ export default function App() {
     ].filter(Boolean).join(' ')
     setReviewNotice({ fileKey: active.key, message: summary })
   }
+
+  const undoDecision = () => {
+    if (!active || active.status !== 'ready') return
+    const history = decisionHistory.current.get(active.key)
+    const previous = history?.past.pop()
+    if (!history || !previous) return
+    history.future.push({ ...active.decisions })
+    if (history.future.length > MAX_DECISION_HISTORY) history.future.splice(0, history.future.length - MAX_DECISION_HISTORY)
+    decisionHistory.current.set(active.key, history)
+    setHistoryRevision(revision => revision + 1)
+    updateItem(active.key, { decisions: previous })
+    setReviewNotice(null)
+  }
+
+  const redoDecision = () => {
+    if (!active || active.status !== 'ready') return
+    const history = decisionHistory.current.get(active.key)
+    const next = history?.future.pop()
+    if (!history || !next) return
+    history.past.push({ ...active.decisions })
+    if (history.past.length > MAX_DECISION_HISTORY) history.past.splice(0, history.past.length - MAX_DECISION_HISTORY)
+    decisionHistory.current.set(active.key, history)
+    setHistoryRevision(revision => revision + 1)
+    updateItem(active.key, { decisions: next })
+    setReviewNotice(null)
+  }
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((!event.ctrlKey && !event.metaKey) || event.altKey || event.isComposing) return
+      if (event.target instanceof HTMLElement && (event.target.isContentEditable || event.target.closest('input, textarea, select, [contenteditable="true"], [role="textbox"]'))) return
+      const key = event.key.toLowerCase()
+      const undo = key === 'z' && !event.shiftKey
+      const redo = key === 'y' || (key === 'z' && event.shiftKey)
+      if ((!undo && !redo) || page !== 'work' || active?.status !== 'ready' || pendingLossKey || pendingBatchReview) return
+      if (undo ? !canUndo : !canRedo) return
+      event.preventDefault()
+      if (redo) redoDecision()
+      else undoDecision()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [active, canRedo, canUndo, page, pendingBatchReview, pendingLossKey])
+
+  useEffect(() => {
+    if (!batchReviewOpen) return
+    const dialog = batchReviewDialog.current
+    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    batchReviewCancel.current?.focus()
+    const onDialogKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        setPendingBatchReview(null)
+        return
+      }
+      if (event.key !== 'Tab' || !dialog) return
+      const focusable = Array.from(dialog.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      ))
+      const first = focusable[0]
+      const last = focusable[focusable.length - 1]
+      if (!first || !last) {
+        event.preventDefault()
+        dialog.focus()
+      } else if (event.shiftKey && (document.activeElement === first || !dialog.contains(document.activeElement))) {
+        event.preventDefault()
+        last.focus()
+      } else if (!event.shiftKey && (document.activeElement === last || !dialog.contains(document.activeElement))) {
+        event.preventDefault()
+        first.focus()
+      }
+    }
+    window.addEventListener('keydown', onDialogKeyDown)
+    return () => {
+      window.removeEventListener('keydown', onDialogKeyDown)
+      window.requestAnimationFrame(() => {
+        const trigger = batchReviewTrigger.current
+        if (trigger?.isConnected && !trigger.disabled) trigger.focus()
+        else if (previousFocus?.isConnected && !(previousFocus instanceof HTMLButtonElement && previousFocus.disabled)) previousFocus.focus()
+        else searchInput.current?.focus()
+      })
+    }
+  }, [batchReviewOpen, pendingBatchReview?.fileKey])
 
   const exportFile = async (lossAccepted = false) => {
     if (!active || active.status !== 'ready' || !active.result || unreviewed || !desktop) return
@@ -526,15 +676,18 @@ export default function App() {
         v: 2, op: 'export', path: active.path, source_sha256: active.result.document.sha256,
         manifest_digest: active.result.document.manifest_digest,
         output_profile: 'docx.word-text-to-txt.v2',
+        replacement_mode: replacementMode,
         output_dir: outputDir,
         decisions: active.result.findings.map(finding => ({ id: finding.id, action: active.decisions[finding.id] })),
       } : active.result.v === 3 ? {
         v: 3, op: 'export', path: active.path, source_sha256: active.result.document.sha256,
         profile: active.result.document.profile, manifest_digest: active.result.manifest_digest,
+        replacement_mode: replacementMode,
         output_dir: outputDir,
         decisions: active.result.findings.map(finding => ({ id: finding.id, action: active.decisions[finding.id] })),
       } : {
         v: 1, op: 'export', path: active.path, source_sha256: active.result.document.sha256,
+        replacement_mode: replacementMode,
         output_dir: outputDir,
         decisions: active.result.findings.map(finding => ({ id: finding.id, action: active.decisions[finding.id] })),
       }
@@ -586,7 +739,7 @@ export default function App() {
         </nav>
         <div className="sidebar-spacer" />
         <div className="sidebar-note"><span className="note-icon"><LockKeyhole size={17} /></span><strong>Локальная обработка</strong><p>TXT, DOCX, XML, CSV и JSON обрабатываются на этом устройстве.</p></div>
-        <div className="sidebar-bottom"><span>Интерфейс 0.1.3</span><span className="sidebar-dot" /> <span>{desktop ? 'Настольная версия' : 'Демо интерфейса'}</span></div>
+        <div className="sidebar-bottom"><span>Интерфейс 0.1.4</span><span className="sidebar-dot" /> <span>{desktop ? 'Настольная версия' : 'Демо интерфейса'}</span></div>
       </aside>
 
       <main className="workspace">
@@ -631,7 +784,7 @@ export default function App() {
             <h1 className="sr-only">Проверка и обезличивание документов</h1>
             <div className="queue-toolbar"><div><strong>Файлы в сеансе</strong><span>{completed} из {items.length} обработано{pending ? ` · ${pending} в очереди` : ''}</span></div><button className="button-quiet" onClick={addFiles}><Plus size={16} /> Добавить</button></div>
             <div className="file-strip" aria-label="Файлы сеанса">
-              {items.map(item => <button key={item.key} type="button" className={`file-chip ${active?.key === item.key ? 'selected' : ''}`} onClick={() => { setSelected(item.key); setFilter('all'); setView('before'); setFindingPage(0); setFocusTarget(null); setReviewNotice(null) }}>
+              {items.map(item => <button key={item.key} type="button" className={`file-chip ${active?.key === item.key ? 'selected' : ''}`} onClick={() => { setSelected(item.key); setFilter('all'); setCategoryFilter('all'); setSearchQuery(''); setView('before'); setFindingPage(0); setFocusTarget(null); setPendingBatchReview(null); setReviewNotice(null) }}>
                 <FileText size={17} /><span className="file-chip-name">{item.name}</span>
                 <span className={`status-dot ${item.blockedReason ? 'unsupported' : item.status}`} aria-label={item.blockedReason ? 'Требует внимания' : item.status} />
               </button>)}
@@ -639,7 +792,7 @@ export default function App() {
 
             {active && <div className="document-panel">
               <div className="doc-toolbar"><div className="doc-icon"><FileText size={23} /></div><div className="doc-title"><strong title={active.name}>{active.name}</strong><span>{sizeLabel(active.size)}{active.size ? ' · ' : ''}{active.status === 'analyzing' ? 'Анализ…' : active.status === 'queued' ? 'Ожидает обработки' : active.status === 'unsupported' ? 'Формат не поддерживается' : active.status === 'error' ? 'Ошибка обработки' : active.status === 'exporting' ? 'Экспорт и проверка…' : active.status === 'exported' ? 'Результат создан' : `${findings.length} находок · ${unreviewed} без решения`}</span></div>
-                <button className="icon-button remove-button" aria-label={`Убрать ${active.name} из сеанса`} title="Убрать из сеанса" onClick={() => { setItems(old => old.filter(item => item.key !== active.key)); setSelected(null) }}><Trash2 size={17} /></button>
+                <button className="icon-button remove-button" aria-label={`Убрать ${active.name} из сеанса`} title="Убрать из сеанса" onClick={() => { decisionHistory.current.delete(active.key); setHistoryRevision(revision => revision + 1); setPendingBatchReview(null); setFilter('all'); setCategoryFilter('all'); setSearchQuery(''); setView('before'); setFindingPage(0); setFocusTarget(null); setItems(old => old.filter(item => item.key !== active.key)); setSelected(null) }}><Trash2 size={17} /></button>
               </div>
               {(active.status === 'queued' || active.status === 'analyzing') && <div className="processing-state" role="status"><div className="spinner" /><strong>{active.status === 'queued' ? 'Ожидание очереди' : /\.docx$/i.test(active.name) ? 'Проверяем внутренние части DOCX' : 'Ищем находки в документе'}</strong><p>Обработка выполняется локально.</p></div>}
               {(active.status === 'unsupported' || active.status === 'error') && <div className="problem-state" role="alert"><AlertCircle size={24} /><strong>{active.status === 'unsupported' ? 'Профиль файла пока не поддерживается' : 'Не удалось обработать файл'}</strong><p>{active.error}</p><button className="button-secondary" onClick={addFiles}>Выбрать другой файл</button></div>}
@@ -658,9 +811,9 @@ export default function App() {
                 {active.result?.v === 2 && active.result.manifest.nodes.some(node =>
                   node.kind === 'filename' && node.coverage === 'excluded_by_policy' && node.extractor === 'generic-output-name.v1'
                 ) && <div className="policy-notice"><Info size={16} /><span>Имя исходного файла не сканируется и не включается в TXT. Для результата создаётся случайное имя.</span></div>}
-                <div className="preview-heading"><div><strong>Предпросмотр</strong><span>{view === 'result' ? 'Повторно открытый сохранённый файл, сверенный по SHA-256.' : view === 'after' ? 'План замен по принятым решениям. Это не открытый выходной файл.' : 'Подсветка помогает проверить находки и не заменяет проверку выходного файла.'}</span></div><div className="segmented" aria-label="Режим предпросмотра"><button className={view === 'before' ? 'selected' : ''} onClick={() => setView('before')}>До</button><button className={view === 'after' ? 'selected' : ''} onClick={() => setView('after')}>План замен</button>{active.status === 'exported' && active.verifiedPreview !== undefined && <button className={view === 'result' ? 'selected' : ''} onClick={() => setView('result')}>Результат</button>}</div></div>
-                <div className="paper-wrap"><div className="paper-label"><FileText size={14} /> {active.result?.v === 2 ? 'Текст DOCX' : active.result?.v === 3 ? 'Значения полей документа' : 'Текст документа'} <span>{view === 'result' ? 'Сохранённый файл' : view === 'after' ? 'План, выходной файл не открыт' : active.result?.v === 2 ? 'Представление, не оформление Word' : active.result?.v === 3 ? 'Поля; структура сохраняется при экспорте' : 'Оригинал'}</span></div>
-                  {view === 'result' ? active.verifiedPreview !== undefined ? <div className="document-text">{active.verifiedPreview}</div> : <div className="preview-unavailable"><Info size={20} />Сохранённый файл не удалось повторно открыть.</div> : active.result?.v === 2 && !active.result.texts.length ? <div className="preview-unavailable"><Info size={20} />Текст DOCX пока не извлечён. Проверка внутренних частей не является поиском персональных данных.</div> : active.preview !== undefined ? <DocumentText text={active.preview} findings={findings} decisions={active.decisions} view={view} activeFindingId={activeFindingId} /> : <div className="preview-unavailable"><Info size={20} />{active.previewError ?? 'Загружаем предпросмотр…'}</div>}
+                <div className="preview-heading"><div><strong>Предпросмотр</strong><span>{view === 'result' ? 'Повторно открытый сохранённый файл, сверенный по SHA-256.' : view === 'after' ? `План замен по принятым решениям${replacementMode === 'labels.v1' ? ' с постоянными метками' : ' на [СКРЫТО]'}. Это не открытый выходной файл.` : 'Подсветка помогает проверить находки и не заменяет проверку выходного файла.'}</span></div><div className="segmented" aria-label="Режим предпросмотра"><button className={view === 'before' ? 'selected' : ''} onClick={() => setView('before')}>До</button><button className={view === 'after' ? 'selected' : ''} onClick={() => setView('after')}>План замен</button>{active.status === 'exported' && active.verifiedPreview !== undefined && <button className={view === 'result' ? 'selected' : ''} onClick={() => setView('result')}>Результат</button>}</div></div>
+                <div className="paper-wrap"><div className="paper-label"><FileText size={14} /> {active.result?.v === 2 ? 'Текст DOCX' : active.result?.v === 3 ? 'Значения полей документа' : 'Текст документа'} <span>{view === 'result' ? 'Сохранённый файл' : view === 'after' ? replacementMode === 'labels.v1' ? 'План · метки, например [ПОЧТА 1]' : 'План · замена на [СКРЫТО]' : active.result?.v === 2 ? 'Представление, не оформление Word' : active.result?.v === 3 ? 'Поля; структура сохраняется при экспорте' : 'Оригинал'}</span></div>
+                  {view === 'result' ? active.verifiedPreview !== undefined ? <div className="document-text">{active.verifiedPreview}</div> : <div className="preview-unavailable"><Info size={20} />Сохранённый файл не удалось повторно открыть.</div> : active.result?.v === 2 && !active.result.texts.length ? <div className="preview-unavailable"><Info size={20} />Текст DOCX пока не извлечён. Проверка внутренних частей не является поиском персональных данных.</div> : active.preview !== undefined ? <DocumentText text={active.preview} findings={findings} decisions={active.decisions} view={view} activeFindingId={activeFindingId} replacementMode={replacementMode} replacementLabels={replacementLabels} /> : <div className="preview-unavailable"><Info size={20} />{active.previewError ?? 'Загружаем предпросмотр…'}</div>}
                 </div>
                 {active.result?.v === 3 && <div className="policy-notice"><Info size={16} /><span>XML, CSV и JSON сохраняются с той же структурой полей. Пробелы, кавычки и оформление записи могут измениться.</span></div>}
                 {active.error && <div role="alert" className="inline-error"><AlertCircle size={17} />{active.error}</div>}
@@ -671,28 +824,30 @@ export default function App() {
               </>}
             </div>}
           </>}
-          {!desktop && <div className="demo-notice"><Info size={16} /> Демо интерфейса: находки показаны примерным шаблоном, сохранение отключено. Для работы с документами запустите настольное приложение.</div>}
+          {!desktop && <div className="demo-notice"><Info size={16} /> Демо интерфейса: показан только примерный план замен, экспорт недоступен. Для обработки и сохранения документов запустите настольное приложение.</div>}
         </div>}
 
-        {page === 'history' && <div className="secondary-page"><span className="eyebrow">ТЕКУЩИЙ СЕАНС</span><h1>Файлы и результаты</h1><p>Здесь видны только файлы, добавленные с момента запуска. Содержимое документов в истории интерфейса не записывается.</p>{items.length ? <div className="session-list">{items.map(item => <button key={item.key} onClick={() => { setSelected(item.key); setPage('work') }}><FileText size={19} /><span><strong>{item.name}</strong><small>{item.status === 'exported' ? 'Экспортирован' : item.status === 'ready' ? 'Ожидает проверки' : item.status === 'error' || item.status === 'unsupported' ? 'Требует внимания' : 'Обработка'}</small></span><ChevronRight size={18} /></button>)}</div> : <div className="secondary-empty"><Clock3 size={28} /><strong>В этом сеансе файлов пока нет</strong><button className="button-secondary" onClick={() => setPage('work')}>Перейти к обработке <ArrowRight size={16} /></button></div>}</div>}
-        {page === 'settings' && <div className="secondary-page"><span className="eyebrow">ПРЕДПОЧТЕНИЯ</span><h1>Настройки</h1><p>Параметры интерфейса для этого устройства.</p><section className="settings-card"><div><strong>Тема оформления</strong><span>Переключайте вручную в любое время.</span></div><button className="button-secondary" onClick={() => setTheme(theme === 'light' ? 'dark' : 'light')}>{theme === 'light' ? <Sun size={17} /> : <Moon size={17} />}{theme === 'light' ? 'Светлая' : 'Тёмная'}<ChevronDown size={16} /></button></section><section className="settings-card"><div><label htmlFor="text-size"><strong>Размер текста</strong></label><span>Увеличивает текст, кнопки и подписи во всём интерфейсе.</span></div><select id="text-size" className="text-size-select" value={textSize} onChange={event => setTextSize(event.target.value as TextSize)}><option value="comfortable">Комфортный</option><option value="large">Крупный</option><option value="largest">Очень крупный</option></select></section><section className="settings-card"><div><strong>Профиль обработки</strong><span>TXT UTF-8; текст обычных DOCX; поля XML, CSV и JSON. Непроверенные части отмечаются отдельно.</span></div><span className="settings-value">TXT · DOCX · XML · CSV · JSON</span></section><p className="settings-footnote">Тема и размер текста хранятся локально в браузерном хранилище интерфейса. Содержимое документов туда не записывается.</p></div>}
-        {page === 'help' && <div className="secondary-page"><span className="eyebrow">СПРАВКА</span><h1>Как проверить документ</h1><p>Доступны TXT, DOCX, XML, CSV и JSON. DOCX сохраняется как текст; XML, CSV и JSON сохраняют структуру полей.</p><div className="help-grid"><section><FilePlus2 size={22} /><strong>1. Добавьте файлы</strong><p>Выберите несколько файлов{desktop ? ' TXT, DOCX, XML, CSV или JSON.' : ' TXT или перетащите их в окно.'}</p></section><section><ListFilter size={22} /><strong>2. Решите по каждой находке</strong><p>Откройте короткий фрагмент, затем нажмите «Скрыть» или «Оставить».</p></section><section><FileCheck2 size={22} /><strong>3. Создайте результат</strong><p>Программа повторно откроет новый файл и проверит выбранные замены перед сообщением об успехе.</p></section></div><div className="help-note"><AlertCircle size={19} />Автоматический поиск может пропустить данные. Перед передачей результата другому получателю просмотрите его целиком.</div><button className="button-primary" onClick={() => setPage('work')}><ArrowLeft size={17} /> К обработке</button></div>}
+        {page === 'history' && <div className="secondary-page"><span className="eyebrow">ТЕКУЩИЙ СЕАНС</span><h1>Файлы и результаты</h1><p>Здесь видны только файлы, добавленные с момента запуска. Содержимое документов в истории интерфейса не записывается.</p>{items.length ? <div className="session-list">{items.map(item => <button key={item.key} onClick={() => { setSelected(item.key); setPage('work'); setFilter('all'); setCategoryFilter('all'); setSearchQuery(''); setView('before'); setFindingPage(0); setFocusTarget(null); setPendingBatchReview(null) }}><FileText size={19} /><span><strong>{item.name}</strong><small>{item.status === 'exported' ? 'Экспортирован' : item.status === 'ready' ? 'Ожидает проверки' : item.status === 'error' || item.status === 'unsupported' ? 'Требует внимания' : 'Обработка'}</small></span><ChevronRight size={18} /></button>)}</div> : <div className="secondary-empty"><Clock3 size={28} /><strong>В этом сеансе файлов пока нет</strong><button className="button-secondary" onClick={() => setPage('work')}>Перейти к обработке <ArrowRight size={16} /></button></div>}</div>}
+        {page === 'settings' && <div className="secondary-page"><span className="eyebrow">ПРЕДПОЧТЕНИЯ</span><h1>Настройки</h1><p>Параметры интерфейса для этого устройства.</p><section className="settings-card"><div><strong>Тема оформления</strong><span>Переключайте вручную в любое время.</span></div><button className="button-secondary" onClick={() => setTheme(theme === 'light' ? 'dark' : 'light')}>{theme === 'light' ? <Sun size={17} /> : <Moon size={17} />}{theme === 'light' ? 'Светлая' : 'Тёмная'}<ChevronDown size={16} /></button></section><section className="settings-card"><div><label htmlFor="text-size"><strong>Размер текста</strong></label><span>Увеличивает текст, кнопки и подписи во всём интерфейсе.</span></div><select id="text-size" className="text-size-select" value={textSize} onChange={event => setTextSize(event.target.value as TextSize)}><option value="comfortable">Комфортный</option><option value="large">Крупный</option><option value="largest">Очень крупный</option></select></section><section className="settings-card"><div><label htmlFor="replacement-mode"><strong>Замена при скрытии</strong></label><span>Метки остаются одинаковыми для точных повторов и нумеруются в исходном порядке. Режим виден в плане замен перед сохранением.</span></div><select id="replacement-mode" className="text-size-select" value={replacementMode} onChange={event => setReplacementMode(event.target.value as ReplacementMode)}><option value="labels.v1">Постоянные метки, например [ПОЧТА 1]</option><option value="mask">Общая метка [СКРЫТО]</option></select></section>{!desktop && <p className="settings-footnote">В демо можно посмотреть только план замен; экспорт недоступен.</p>}<section className="settings-card"><div><strong>Профиль обработки</strong><span>TXT UTF-8; текст обычных DOCX; поля XML, CSV и JSON. Непроверенные части отмечаются отдельно.</span></div><span className="settings-value">TXT · DOCX · XML · CSV · JSON</span></section><p className="settings-footnote">Тема и размер текста хранятся локально в браузерном хранилище интерфейса. Содержимое документов туда не записывается.</p></div>}
+        {page === 'help' && <div className="secondary-page"><span className="eyebrow">СПРАВКА</span><h1>Как проверить документ</h1><p>Доступны TXT, DOCX, XML, CSV и JSON. DOCX сохраняется как текст; XML, CSV и JSON сохраняют структуру полей.</p><div className="help-grid"><section><FilePlus2 size={22} /><strong>1. Добавьте файлы</strong><p>Выберите несколько файлов{desktop ? ' TXT, DOCX, XML, CSV или JSON.' : ' TXT или перетащите их в окно.'}</p></section><section><ListFilter size={22} /><strong>2. Найдите и решите</strong><p>Ищите по тексту и выбирайте категорию. Решение для точного повтора применяется ко всем таким находкам; Ctrl+Z отменяет последнее решение, Ctrl+Y или Ctrl+Shift+Z возвращает его.</p></section><section><FileCheck2 size={22} /><strong>3. Создайте результат</strong><p>По умолчанию скрытые значения заменяются постоянными метками, например [ПОЧТА 1]. В настройках можно выбрать общую метку [СКРЫТО]. Перед сохранением просмотрите план; настольная версия повторно откроет и проверит новый файл.</p></section></div><div className="help-note"><AlertCircle size={19} />Автоматический поиск может пропустить данные. Перед передачей результата другому получателю просмотрите его целиком.</div><button className="button-primary" onClick={() => setPage('work')}><ArrowLeft size={17} /> К обработке</button></div>}
       </main>
 
       {page === 'work' && active && <aside className="inspector" aria-label="Панель находок">
-        <div className="inspector-heading"><span className="inspector-icon"><ShieldCheck size={18} /></span><div><strong>Находки</strong><small>Проверка по документу</small></div><span className="inspector-count">{findings.length}</span></div>
+        <div className="inspector-heading"><span className="inspector-icon"><ShieldCheck size={18} /></span><div><strong>Находки</strong><small>Проверка по документу</small></div><span className="inspector-count">{findings.length}</span><div className="review-history-actions" role="group" aria-label="История решений"><button type="button" onClick={undoDecision} disabled={!canUndo} aria-label="Отменить последнее решение" aria-keyshortcuts="Control+Z Meta+Z" title="Отменить последнее решение · Ctrl+Z"><Undo2 size={16} /></button><button type="button" onClick={redoDecision} disabled={!canRedo} aria-label="Повторить отменённое решение" aria-keyshortcuts="Control+Y Control+Shift+Z Meta+Shift+Z" title="Повторить отменённое решение · Ctrl+Y или Ctrl+Shift+Z"><Redo2 size={16} /></button></div></div>
         {!active || !active.result ? <div className="inspector-empty"><div className="inspector-illustration"><Search size={30} strokeWidth={1.5} /></div><h2>Находки появятся здесь</h2><p>После добавления файла покажем короткие фрагменты с контекстом и сообщим о непроверенных частях.</p><div className="inspector-separator" /><strong>В текущем срезе</strong><div className="scope-row"><span className="scope-dot" /> TXT/DOCX: электронная почта и телефоны</div><div className="scope-row"><span className="scope-dot" /> XML/CSV/JSON: ФИО, адреса и реквизиты по правилам</div><div className="scope-row"><span className="scope-dot" /> Возможные совпадения для ручной проверки</div><div className="scope-row"><span className="scope-dot" /> Повторная проверка сохранённого файла</div></div> : <>
           <div className="inspector-summary"><div><strong>{findings.length - unreviewed}<span> / {findings.length}</span></strong><small>решений принято</small></div><div className="mini-track"><span style={{ width: `${findings.length ? ((findings.length - unreviewed) / findings.length) * 100 : 100}%` }} /></div></div>
-          <ReviewBatchAction ready={active.status === 'ready'} plan={batchReviewPlan} onApply={hidePendingFindings} />
+          <ReviewBatchAction ready={active.status === 'ready'} plan={batchReviewPlan} onApply={requestBatchReview} buttonRef={batchReviewTrigger} />
           {reviewNotice?.fileKey === active.key && <p className="batch-review-notice" role="status" aria-live="polite">{reviewNotice.message}</p>}
-          <div className="filter-line" aria-label="Фильтр находок"><button className={filter === 'all' ? 'active' : ''} onClick={() => { setFilter('all'); setFindingPage(0) }}>Все</button><button className={filter === 'possible' ? 'active' : ''} onClick={() => { setFilter('possible'); setFindingPage(0) }}>Возможные</button><button className={filter === 'unreviewed' ? 'active' : ''} onClick={() => { setFilter('unreviewed'); setFindingPage(0) }}>Без решения</button></div>
+          <div className="filter-line" aria-label="Фильтр находок"><button className={filter === 'all' ? 'active' : ''} onClick={() => { setFilter('all'); setFindingPage(0) }}>Все</button><button className={filter === 'possible' ? 'active' : ''} onClick={() => { setFilter('possible'); setFindingPage(0) }}>Возможные</button><button className={filter === 'certain' ? 'active' : ''} onClick={() => { setFilter('certain'); setFindingPage(0) }}>Уверенные</button><button className={filter === 'unreviewed' ? 'active' : ''} onClick={() => { setFilter('unreviewed'); setFindingPage(0) }}>Без решения</button></div>
+          <div className="finding-tools"><label className="finding-search"><Search size={15} /><input ref={searchInput} id="finding-search" type="search" value={searchQuery} onChange={event => { setSearchQuery(event.target.value); setFindingPage(0) }} aria-label="Поиск по находкам" placeholder="Поиск по тексту" /></label><label className="sr-only" htmlFor="finding-category">Категория находок</label><select id="finding-category" value={categoryFilter} onChange={event => { setCategoryFilter(event.target.value as CategoryFilter); setFindingPage(0) }} aria-label="Категория находок"><option value="all">Все категории</option>{Object.entries(categoryNames).map(([category, name]) => <option key={category} value={category}>{name}</option>)}</select></div>
           {unreviewed > 0 && <button type="button" className="next-unreviewed" onClick={nextUnreviewed}>Следующая без решения <ArrowRight size={15} /></button>}
           <div className="findings-range" aria-live="polite">{showFindings.length ? `${currentFindingPage * FINDINGS_PER_PAGE + 1}–${Math.min((currentFindingPage + 1) * FINDINGS_PER_PAGE, showFindings.length)} из ${showFindings.length} по фильтру` : '0 находок по фильтру'}</div>
-          <div className="findings-scroll">{showFindings.length ? pageFindings.map(finding => <FindingCard key={finding.id} finding={finding} decision={active.decisions[finding.id]} onDecision={action => decide(finding.id, action)} onShow={() => showInText(finding)} active={activeFindingId === finding.id} previewAvailable={active.preview !== undefined} repeatCount={repeatCounts.get(finding.value) ?? 1} />) : <div className="no-findings"><CheckCircle2 size={24} /><strong>{findings.length ? 'По фильтру ничего нет' : active.blockedReason ? 'Проверка неполная' : 'Совпадений не обнаружено'}</strong><p>{findings.length ? 'Выберите другой фильтр.' : active.blockedReason ? 'Есть непроверенные части. Отсутствие находок здесь не означает отсутствие данных в файле.' : 'Автоматический поиск не гарантирует отсутствие чувствительных данных. Просмотрите документ перед передачей.'}</p></div>}</div>
+          <div className="findings-scroll">{showFindings.length ? pageFindings.map(finding => <FindingCard key={finding.id} finding={finding} decision={active.decisions[finding.id]} onDecision={action => decide(finding.id, action)} onShow={() => showInText(finding)} active={activeFindingId === finding.id} previewAvailable={active.preview !== undefined} repeatCount={repeatCounts.get(finding.value) ?? 1} />) : <div className="no-findings"><CheckCircle2 size={24} /><strong>{findings.length ? 'По фильтру ничего нет' : active.blockedReason ? 'Проверка неполная' : 'Совпадений не обнаружено'}</strong><p>{findings.length ? 'Измените запрос или фильтр.' : active.blockedReason ? 'Есть непроверенные части. Отсутствие находок здесь не означает отсутствие данных в файле.' : 'Автоматический поиск не гарантирует отсутствие чувствительных данных. Просмотрите документ перед передачей.'}</p></div>}</div>
           {showFindings.length > FINDINGS_PER_PAGE && <div className="findings-pager" role="group" aria-label="Страницы находок"><button type="button" onClick={() => setFindingPage(currentFindingPage - 1)} disabled={currentFindingPage === 0} aria-label="Предыдущая страница находок"><ArrowLeft size={16} /></button><span>Страница {currentFindingPage + 1} из {findingPageCount}</span><button type="button" onClick={() => setFindingPage(currentFindingPage + 1)} disabled={currentFindingPage >= findingPageCount - 1} aria-label="Следующая страница находок"><ArrowRight size={16} /></button></div>}
           <div className="inspector-foot"><Info size={16} /><span>«Уверенно» означает оценку детектора, а не гарантированную правильность. Решение требуется для всех находок.</span></div>
         </>}
       </aside>}
+      {pendingBatchReview && active?.key === pendingBatchReview.fileKey && <div className="loss-backdrop" role="presentation"><div ref={batchReviewDialog} className="loss-dialog" role="dialog" aria-modal="true" aria-labelledby="batch-review-title" tabIndex={-1}><h2 id="batch-review-title">Скрыть все оставшиеся?</h2><p>Будут обработаны {pendingBatchReview.pendingCount} находок без решения в текущем файле, включая другие страницы и категории. Точные повторы учтут прежний выбор; группы с противоречивыми решениями останутся без решения.</p><div className="loss-actions"><button ref={batchReviewCancel} type="button" className="button-secondary" onClick={() => setPendingBatchReview(null)}>Отмена</button><button type="button" className="button-primary" onClick={hidePendingFindings}>Применить решения</button></div></div></div>}
       {pendingLossKey && active?.key === pendingLossKey && <div className="loss-backdrop" role="presentation"><div className="loss-dialog" role="dialog" aria-modal="true" aria-labelledby="loss-title"><h2 id="loss-title">Экспорт DOCX в TXT</h2><p>В результат попадёт только текст документа, таблиц, колонтитулов и заметок. Оформление, изображения, стили и свойства документа не переносятся в TXT. Исходный DOCX останется без изменений. Экспорт начнётся только после выбора папки и повторной проверки результата.</p><div className="loss-actions"><button type="button" className="button-secondary" onClick={() => setPendingLossKey(null)}>Отмена</button><button type="button" className="button-primary" onClick={() => void exportFile(true)}>Понятно, продолжить</button></div></div></div>}
     </div>
   )

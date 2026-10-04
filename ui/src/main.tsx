@@ -14,7 +14,7 @@ function localDiagnostic(error: Error, componentStack: string): string {
     .filter((name): name is string => Boolean(name))
     .slice(0, 8)
   return [
-    'Версия: 0.1.3',
+    'Версия: 0.1.4',
     `Тип ошибки: ${errorName}`,
     `Файл: ${frame ? `${frame[1]}:${frame[2]}:${frame[3]}` : 'недоступен'}`,
     `Компоненты: ${components.length ? components.join(' → ') : 'недоступны'}`,

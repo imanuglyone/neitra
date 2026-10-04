@@ -15,6 +15,7 @@ try {
     default: App, DocumentText, FindingCard, ReviewBatchAction, decideForExactValue,
     hideUnreviewedFindings, structuredView,
   } = await server.ssrLoadModule('/src/App.tsx')
+  const { buildReplacementLabels } = await server.ssrLoadModule('/src/replacementLabels.ts')
   const html = renderToString(createElement(App))
   const styles = await readFile(new URL('../src/styles.css', import.meta.url), 'utf8')
   assert.match(html, /Обезличивание файлов/)
@@ -28,7 +29,7 @@ try {
   assert.match(html, /Выбрать файлы/)
   assert.match(html, /src="\/neitra-mark\.svg"/)
   assert.match(html, /src="\/neitra-prism\.svg" alt="" aria-hidden="true"/)
-  assert.match(html, /Интерфейс 0\.1\.3/)
+  assert.match(html, /Интерфейс 0\.1\.4/)
   assert.match(html, /aria-label="Включить тёмную тему"/)
   assert.match(styles, /:root\[data-theme="dark"\] \.drop-area/)
   assert.match(styles, /--button-start:#9167ed/)
@@ -124,6 +125,41 @@ try {
   assert.deepEqual(originalExactChoices, { similar: 'keep' })
   assert.deepEqual(decideForExactValue(exactRepeats, originalExactChoices, 'missing', 'keep'), originalExactChoices)
 
+  const labelsInAnalysisOrder = [
+    candidate('email-kept-first', 'alice@example.invalid', 'email'),
+    candidate('email-exact-repeat', 'alice@example.invalid', 'email'),
+    candidate('emoji-label', 'alice@example.invalid', 'email'),
+    candidate('email-next', 'other@example.invalid', 'email'),
+    candidate('phone-after-collision', '+70000000000', 'phone'),
+    candidate('inn-independent-counter', '1234567894', 'inn'),
+  ]
+  const labelPlan = buildReplacementLabels(labelsInAnalysisOrder, [
+    'Original surface with a reserved [ПОЧТА 1]',
+    'Separate DOCX/XML surface with [ТЕЛЕФОН 1]',
+  ])
+  assert.equal(labelPlan.get('email-kept-first'), '[ПОЧТА 2]')
+  assert.equal(labelPlan.get('email-exact-repeat'), '[ПОЧТА 2]')
+  assert.equal(labelPlan.get('email-next'), '[ПОЧТА 3]')
+  assert.equal(labelPlan.get('phone-after-collision'), '[ТЕЛЕФОН 2]')
+  assert.equal(labelPlan.get('inn-independent-counter'), '[ИНН 1]')
+
+  const emojiFinding = { ...candidate('emoji-label', 'alice@example.invalid', 'email'), start: 2, end: 23 }
+  const labelPreviewHtml = renderToString(createElement(DocumentText, {
+    text: '😀 alice@example.invalid', findings: [emojiFinding], decisions: { 'emoji-label': 'redact' },
+    view: 'after', replacementMode: 'labels.v1', replacementLabels: labelPlan,
+  }))
+  assert.match(labelPreviewHtml, /😀 <mark[^>]*>\[ПОЧТА 2\]<\/mark>/)
+  const keptPreviewHtml = renderToString(createElement(DocumentText, {
+    text: '😀 alice@example.invalid', findings: [emojiFinding], decisions: { 'emoji-label': 'keep' },
+    view: 'after', replacementMode: 'labels.v1', replacementLabels: labelPlan,
+  }))
+  assert.match(keptPreviewHtml, /😀 <mark[^>]*>alice@example\.invalid<\/mark>/)
+  const maskPreviewHtml = renderToString(createElement(DocumentText, {
+    text: '😀 alice@example.invalid', findings: [emojiFinding], decisions: { 'emoji-label': 'redact' },
+    view: 'after', replacementMode: 'mask', replacementLabels: labelPlan,
+  }))
+  assert.match(maskPreviewHtml, /😀 <mark[^>]*>\[СКРЫТО\]<\/mark>/)
+
   const disabledBatchHtml = renderToString(createElement(ReviewBatchAction, {
     ready: false, plan: allPendingPlan, onApply: () => {},
   }))
@@ -133,7 +169,7 @@ try {
     ready: true, plan: allPendingPlan, onApply: () => {},
   }))
   assert.doesNotMatch(readyBatchHtml, /<button[^>]*disabled/)
-  assert.match(readyBatchHtml, /Скрыть без решения <span>139<\/span>/)
+  assert.match(readyBatchHtml, /Скрыть все оставшиеся <span>139<\/span>/)
   const emptyBatchHtml = renderToString(createElement(ReviewBatchAction, {
     ready: true, plan: emptyPlan, onApply: () => {},
   }))
@@ -149,6 +185,7 @@ try {
   console.log('PASS: active findings are highlighted and announced in the text and review list.')
   console.log('PASS: batch review handles all 139 findings, preserves choices, and leaves conflicting legacy groups pending.')
   console.log('PASS: individual choices apply to exact repeated values and the batch action is scoped and disabled correctly.')
+  console.log('PASS: stable labels use analysis order, exact repeats, category counters, cross-surface collision skips, and Unicode-safe previews.')
 } finally {
   await server.close()
 }

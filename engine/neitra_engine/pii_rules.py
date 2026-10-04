@@ -203,6 +203,11 @@ _NON_PII_HINTS = (
     ("manufacturer", "code"), ("okato",), ("oktmo",),
 )
 _REDACTION_MARKER = "[СКРЫТО]"
+_REPLACEMENT_MARKERS = re.compile(
+    re.escape(_REDACTION_MARKER) + r"|\[(?:ПОЧТА|ТЕЛЕФОН|ИНН|СНИЛС|ФИО|АДРЕС|ПАСПОРТ|"
+    r"ДАТА РОЖДЕНИЯ|СЧЁТ|ОРГАНИЗАЦИЯ|ОГРН|КПП|ДОКУМЕНТ|ТРАНСПОРТ) [1-9][0-9]*\]",
+    re.IGNORECASE,
+)
 _PLACEHOLDERS = frozenset({
     "[скрыто]", "б/н", "без номера", "нет", "не указан", "не указано",
     "не задано", "-", "--", "n/a", "na", "unknown", "not set", "none", "null",
@@ -281,7 +286,7 @@ def _visible_spans(text: str) -> tuple[tuple[int, int], ...]:
     """Return non-marker text segments with offsets preserved."""
     spans: list[tuple[int, int]] = []
     cursor = 0
-    for match in re.finditer(re.escape(_REDACTION_MARKER), text, re.IGNORECASE):
+    for match in _REPLACEMENT_MARKERS.finditer(text):
         if cursor < match.start():
             spans.append((cursor, match.start()))
         cursor = match.end()
@@ -404,8 +409,7 @@ def candidates(text: str, hint: str = "") -> list[tuple[int, int, str, str]]:
     if country_field and address_context:
         address_field = True
 
-    marker_spans = tuple((m.start(), m.end()) for m in re.finditer(
-        re.escape(_REDACTION_MARKER), text, re.IGNORECASE))
+    marker_spans = tuple((m.start(), m.end()) for m in _REPLACEMENT_MARKERS.finditer(text))
     marker_starts = tuple(start for start, _ in marker_spans)
     marker_ends = tuple(end for _, end in marker_spans)
     scan_chars = list(text)

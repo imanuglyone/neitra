@@ -1,6 +1,7 @@
 export type Category = 'email' | 'phone' | 'inn' | 'snils' | 'person' | 'address' | 'passport' | 'birthdate' | 'account' | 'organization' | 'ogrn' | 'kpp' | 'document' | 'vehicle'
 export type Confidence = 'certain' | 'possible'
 export type Decision = 'redact' | 'keep'
+export type ReplacementMode = 'mask' | 'labels.v1'
 
 export interface Finding {
   id: string

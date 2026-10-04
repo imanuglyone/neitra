@@ -52,3 +52,7 @@
 - [PDF](../engine/prototypes/pdf/README.md)
 - [Структурированные форматы](../engine/prototypes/structured/README.md)
 - [Проверки качества ядра](../engine/quality/README.md)
+
+## Обозначения повторов
+
+[Контракт labels.v1](architecture/REPLACEMENT_LABELS.md): точные повторы, режим экспорта и независимая проверка.

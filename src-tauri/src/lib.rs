@@ -849,6 +849,24 @@ fn exact_keys(object: &Map<String, Value>, keys: &[&str]) -> bool {
     object.len() == keys.len() && keys.iter().all(|key| object.contains_key(*key))
 }
 
+    fn exact_keys_with_optional(
+        object: &Map<String, Value>,
+        required: &[&str],
+        optional: &[&str],
+    ) -> bool {
+    required.iter().all(|key| object.contains_key(*key))
+        && object
+            .keys()
+            .all(|key| required.contains(&key.as_str()) || optional.contains(&key.as_str()))
+}
+
+fn exact_export_keys(object: &Map<String, Value>, required: &[&str]) -> bool {
+    exact_keys_with_optional(object, required, &["replacement_mode"])
+        && object.get("replacement_mode").map_or(true, |mode| {
+            matches!(mode.as_str(), Some("mask" | "labels.v1"))
+        })
+}
+
 fn nonempty_string<'a>(object: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
     object.get(key).and_then(Value::as_str).filter(|value| !value.is_empty())
 }
@@ -1508,7 +1526,23 @@ fn validate_v2_request(object: &mut Map<String, Value>, state: &BridgeState) -> 
     let error = |code, message| safe_error_version(2, code, message);
     let operation = match object.get("op").and_then(Value::as_str) {
         Some("analyze") if exact_keys(object, &["v", "op", "path"]) => "analyze",
-        Some("export") if exact_keys(object, &["v", "op", "path", "source_sha256", "manifest_digest", "output_dir", "output_profile", "decisions"]) => "export",
+        Some("export")
+            if exact_export_keys(
+                object,
+                &[
+                    "v",
+                    "op",
+                    "path",
+                    "source_sha256",
+                    "manifest_digest",
+                    "output_dir",
+                    "output_profile",
+                    "decisions",
+                ],
+            ) =>
+        {
+            "export"
+        }
         Some("analyze" | "export") => return Err(error("INVALID_REQUEST", "Некорректные поля запроса.")),
         _ => return Err(error("INVALID_REQUEST", "Операция не поддерживается.")),
     };
@@ -1604,7 +1638,7 @@ fn validate_v3_request(object: &mut Map<String, Value>, state: &BridgeState) -> 
     let error = |code, message| safe_error_version(3, code, message);
     let operation = match object.get("op").and_then(Value::as_str) {
         Some("analyze") if exact_keys(object, &["v", "op", "path"]) => "analyze",
-        Some("export") if exact_keys(object, &[
+        Some("export") if exact_export_keys(object, &[
             "v", "op", "path", "source_sha256", "profile", "manifest_digest", "output_dir", "decisions",
         ]) => "export",
         Some("analyze" | "export") => return Err(error("INVALID_REQUEST", "Некорректные поля запроса.")),
@@ -1678,15 +1712,20 @@ fn validate_request(request: &mut Value, state: &BridgeState) -> Result<(), Valu
     if object.get("v") != Some(&json!(1)) {
         return Err(safe_error("UNSUPPORTED_VERSION", "Версия запроса не поддерживается."));
     }
-    let (operation, keys): (&str, &[&str]) = match object.get("op").and_then(Value::as_str) {
-        Some("analyze") => ("analyze", &["v", "op", "path"]),
-        Some("export") => (
-            "export",
-            &["v", "op", "path", "source_sha256", "output_dir", "decisions"],
-        ),
+    let operation = match object.get("op").and_then(Value::as_str) {
+        Some("analyze") => "analyze",
+        Some("export") => "export",
         _ => return Err(safe_error("UNKNOWN_OPERATION", "Операция не поддерживается.")),
     };
-    if !exact_keys(object, keys) {
+    let valid_shape = match operation {
+        "analyze" => exact_keys(object, &["v", "op", "path"]),
+        "export" => exact_export_keys(
+            object,
+            &["v", "op", "path", "source_sha256", "output_dir", "decisions"],
+        ),
+        _ => false,
+    };
+    if !valid_shape {
         return Err(safe_error("BAD_REQUEST", "Некорректные поля запроса."));
     }
     let Some(path) = object.get("path").and_then(Value::as_str) else {
@@ -2082,7 +2121,7 @@ mod tests {
         analyzed_docx_from_response, authorize_export, canonical_manifest_digest,
         authorize_structured_export, consume_docx_loss_consent, decision_ids_match,
         invalidate_docx_analysis, invalidate_structured_analysis, remember_structured_analysis,
-        valid_v2_analyze_response, validate_v2_request, verify_output_bytes,
+        valid_v2_analyze_response, validate_request, validate_v2_request, verify_output_bytes,
         v2_part_checks_match, v2_sidecar_snapshot_request, read_docx_snapshot,
         registered_output_digest, structured_snapshot_request, validate_v3_request,
         is_docx_text_node_path, is_docx_text_part_path, is_docx_declared_exclusion_path,
@@ -2341,6 +2380,17 @@ mod tests {
     }
 
     #[test]
+    fn structured_export_snapshot_preserves_replacement_mode() {
+        let request = json!({
+            "v":3,"op":"export","path":"source.json","replacement_mode":"mask"
+        });
+        let snapshot = structured_snapshot_request(&request, Path::new("folder/source.json"), b"{}")
+            .expect("structured export snapshot");
+        assert!(snapshot.get("path").is_none());
+        assert_eq!(snapshot["replacement_mode"], "mask");
+    }
+
+    #[test]
     fn structured_host_snapshot_enforces_the_two_mib_limit() {
         let dir = TestDir::new();
         let source = dir.0.join("oversized.json");
@@ -2356,6 +2406,144 @@ mod tests {
             manifest_digest: "b".repeat(64),
             finding_ids: std::collections::HashSet::from(["finding-1".to_owned()]),
             finding_values: HashMap::from([("finding-1".to_owned(), "private".to_owned())]),
+        }
+    }
+
+    fn replacement_export_fixture(version: u64) -> (TestDir, BridgeState, Value) {
+        let dir = TestDir::new();
+        let extension = match version {
+            1 => "txt",
+            2 => "docx",
+            3 => "json",
+            _ => panic!("unsupported protocol version: {version}"),
+        };
+        let source = dir.0.join(format!("source.{extension}"));
+        fs::write(&source, b"synthetic source").expect("write source");
+        let output_dir = dir.0.join("output");
+        fs::create_dir(&output_dir).expect("create output directory");
+        let source_real = source.canonicalize().expect("canonical source");
+        let output_real = output_dir.canonicalize().expect("canonical output directory");
+        let state = BridgeState::default();
+        state
+            .selected_files
+            .lock()
+            .expect("selected files")
+            .insert(source_real.clone());
+        *state
+            .selected_output_dir
+            .lock()
+            .expect("selected output directory") = Some(output_real.clone());
+
+        let request = match version {
+            1 => json!({
+                "v":1,"op":"export","path":source_real.to_str().expect("source path"),
+                "source_sha256":"a".repeat(64),"output_dir":output_real.to_str().expect("output path"),
+                "decisions":[]
+            }),
+            2 => {
+                let analysis = export_analysis();
+                let source_sha256 = analysis.source_sha256.clone();
+                let manifest_digest = analysis.manifest_digest.clone();
+                state.analyzed_docx.lock().expect("analysis registry")
+                    .insert(source_real.clone(), analysis);
+                json!({
+                    "v":2,"op":"export","path":source_real.to_str().expect("source path"),
+                    "source_sha256":source_sha256,"manifest_digest":manifest_digest,
+                    "output_dir":output_real.to_str().expect("output path"),
+                    "output_profile":"docx.word-text-to-txt.v2",
+                    "decisions":[{"id":"finding-0","action":"redact"}]
+                })
+            }
+            3 => {
+                let analysis = structured_test_analysis();
+                let source_sha256 = analysis.source_sha256.clone();
+                let manifest_digest = analysis.manifest_digest.clone();
+                state.analyzed_structured.lock().expect("analysis registry")
+                    .insert(source_real.clone(), analysis);
+                json!({
+                    "v":3,"op":"export","path":source_real.to_str().expect("source path"),
+                    "source_sha256":source_sha256,"profile":"json.tree.v1",
+                    "manifest_digest":manifest_digest,"output_dir":output_real.to_str().expect("output path"),
+                    "decisions":[{"id":"finding-1","action":"redact"}]
+                })
+            }
+            _ => unreachable!(),
+        };
+        (dir, state, request)
+    }
+
+    fn replacement_export_shape(version: u64) -> Value {
+        match version {
+            1 => json!({
+                "v":1,"op":"export","path":"unselected.txt",
+                "source_sha256":"a".repeat(64),"output_dir":"unselected","decisions":[]
+            }),
+            2 => json!({
+                "v":2,"op":"export","path":"unselected.docx",
+                "source_sha256":"a".repeat(64),"manifest_digest":"b".repeat(64),
+                "output_dir":"unselected","output_profile":"docx.word-text-to-txt.v2","decisions":[]
+            }),
+            3 => json!({
+                "v":3,"op":"export","path":"unselected.json",
+                "source_sha256":"a".repeat(64),"profile":"json.tree.v1",
+                "manifest_digest":"b".repeat(64),"output_dir":"unselected","decisions":[]
+            }),
+            _ => panic!("unsupported protocol version: {version}"),
+        }
+    }
+
+    fn assert_invalid_replacement_request(version: u64, mut request: Value) {
+        let error = validate_request(&mut request, &BridgeState::default())
+            .expect_err("invalid replacement request shape must be rejected");
+        let expected_code = if version == 1 { "BAD_REQUEST" } else { "INVALID_REQUEST" };
+        assert_eq!(error["error"]["code"], expected_code);
+    }
+
+    #[test]
+    fn exports_accept_only_optional_replacement_modes_for_v1_v2_and_v3() {
+        for version in [1, 2, 3] {
+            for mode in [None, Some(json!("mask")), Some(json!("labels.v1"))] {
+                let (_dir, state, mut request) = replacement_export_fixture(version);
+                if let Some(value) = &mode {
+                    request["replacement_mode"] = value.clone();
+                }
+                validate_request(&mut request, &state)
+                    .unwrap_or_else(|error| panic!("v{version} mode {mode:?} should pass: {error}"));
+                assert_eq!(request.get("replacement_mode"), mode.as_ref());
+            }
+        }
+    }
+
+    #[test]
+    fn replacement_mode_is_export_only_and_rejects_null_custom_and_bypass_shapes() {
+        for version in [1, 2, 3] {
+            let mut analyze = json!({"v":version,"op":"analyze","path":"unselected"});
+            analyze["replacement_mode"] = json!("labels.v1");
+            assert_invalid_replacement_request(version, analyze);
+
+            for mode in [
+                Value::Null,
+                json!(7),
+                json!(["labels.v1"]),
+                json!({"mode":"labels.v1"}),
+                json!("custom"),
+            ] {
+                let mut request = replacement_export_shape(version);
+                request["replacement_mode"] = mode;
+                assert_invalid_replacement_request(version, request);
+            }
+
+            for (key, value) in [
+                ("replacement", json!("[CUSTOM]")),
+                ("replacement_text", json!("custom output")),
+                ("replacement_table", json!({"email":"custom output"})),
+                ("replacements", json!([{"category":"email","value":"custom"}])),
+            ] {
+                let mut request = replacement_export_shape(version);
+                request["replacement_mode"] = json!("labels.v1");
+                request[key] = value;
+                assert_invalid_replacement_request(version, request);
+            }
         }
     }
 
@@ -2702,6 +2890,20 @@ mod tests {
         assert!(internal.get("path").is_none());
         assert_eq!(internal["source_name"], "source.docx");
         assert_eq!(internal["source_bytes_b64"], "ZG9jeCBieXRlcw==");
+    }
+
+    #[test]
+    fn v2_export_snapshot_preserves_replacement_mode() {
+        let request = json!({
+            "v":2,"op":"export","path":"source.docx","replacement_mode":"labels.v1"
+        });
+        let internal = v2_sidecar_snapshot_request(
+            &request,
+            Path::new("nested/source.docx"),
+            b"docx bytes",
+        ).expect("valid DOCX export snapshot");
+        assert!(internal.get("path").is_none());
+        assert_eq!(internal["replacement_mode"], "labels.v1");
     }
 
     #[test]

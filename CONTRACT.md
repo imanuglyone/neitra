@@ -1,3 +1,9 @@
+# Дополнение 0.1.4 · обозначения повторов
+
+Экспорт получает необязательное поле `replacement_mode`: `mask` или `labels.v1`. Без поля сохраняется прежний `[СКРЫТО]`. Анализ и ответы не меняются. UI выбирает обозначения по умолчанию и показывает текущий способ замены; произвольная замена от клиента не принимается. Порядок, точные повторы и исключение коллизий заданы в [REPLACEMENT_LABELS.md](docs/architecture/REPLACEMENT_LABELS.md). Старые примеры ниже описывают legacy-режим.
+
+Результат по-прежнему повторно читается и проверяется независимо; источник, снимок анализа и решения должны совпадать. Таблица исходных соответствий не записывается в журнал или отдельный файл. Обратная подстановка и ручное выделение пока не поддерживаются.
+
 # Current contract notice — 2026-10-03
 
 The v1 TXT contract below remains unchanged. Historical v2 restrictions at the end describe the earlier minimal DOCX snapshot. The current DOCX profile is `docx.word-text-to-txt.v2`: body/tables, headers/footers, footnotes/endnotes/comments become TXT; known formatting, properties and media are excluded by declared policy. The native host obtains one-use loss consent; unknown or unsafe parts block export. See docs/architecture/FORMAT_CONTRACT_V2.md for current constraints.

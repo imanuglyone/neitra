@@ -1,6 +1,6 @@
 # Работа над Нейтрой
 
-Спасибо за участие в проекте. Актуальная диагностическая версия — 0.1.3 в [рабочем PR #3](https://github.com/imanuglyone/neitra/pull/3); она ещё не объединена с `main`.
+Рабочий кандидат 0.1.4 находится в [draft PR #3](https://github.com/imanuglyone/neitra/pull/3) и ещё не объединён с `main`. Состояние проверок — в [PROJECT_STATE.md](docs/project/PROJECT_STATE.md), подтверждённый пакет — в [DELIVERY.md](docs/installer/DELIVERY.md); версия исходников сама по себе не подтверждает готовность установщика.
 
 ## Предложить изменение
 

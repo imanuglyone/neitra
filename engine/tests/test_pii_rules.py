@@ -3,7 +3,7 @@ from __future__ import annotations
 import unittest
 
 from neitra_engine.core import EngineError, _candidates as core_candidates
-from neitra_engine.pii_rules import MAX_HINT_CHARS, MAX_TEXT_CHARS, candidates
+from neitra_engine.pii_rules import MAX_HINT_CHARS, MAX_TEXT_CHARS, _visible_spans, candidates
 
 
 def make_ogrn(prefix: str) -> str:
@@ -211,8 +211,13 @@ class PiiRulesTest(unittest.TestCase):
             ("vehicle", "TransportIdentifier"),
         ]
         for _category, hint in cases:
-            for marker in ("[СКРЫТО]", " б/н ", "без номера", "нет", "не указан",
-                           "не указано", "-", "--", "n/a"):
+            for marker in (
+                "[СКРЫТО]", "[ПОЧТА 1]", "[ТЕЛЕФОН 2]", "[ИНН 3]", "[СНИЛС 1]",
+                "[ФИО 1]", "[АДРЕС 1]", "[ПАСПОРТ 1]", "[ДАТА РОЖДЕНИЯ 1]",
+                "[СЧЁТ 1]", "[ОРГАНИЗАЦИЯ 1]", "[ОГРН 1]", "[КПП 1]",
+                "[ДОКУМЕНТ 1]", "[ТРАНСПОРТ 1]", " б/н ", "без номера",
+                "нет", "не указан", "не указано", "-", "--", "n/a",
+            ):
                 with self.subTest(hint=hint, marker=marker):
                     self.assertEqual(candidates(marker, hint), [])
 
@@ -223,6 +228,10 @@ class PiiRulesTest(unittest.TestCase):
         mail = "user@example.test [СКРЫТО]"
         result = candidates(mail)
         self.assertEqual([mail[item[0]:item[1]] for item in result], ["user@example.test"])
+
+        arbitrary = "left [CUSTOM 1] right"
+        self.assertEqual([arbitrary[start:end] for start, end in _visible_spans(arbitrary)],
+                         [arbitrary])
 
     def test_hint_is_used_for_detection_but_never_returned(self):
         result = candidates("Иванов Иван Иванович", "HR.ЛичныеДанные.Фамилия")

@@ -24,6 +24,12 @@ from xml.dom import minidom, Node
 from xml.parsers import expat
 
 from .core import EngineError, _fail, _findings, _validate_decisions, _new_text
+from .replacement_labels import (
+    LABELS_MODE,
+    MASK_MODE,
+    plan_replacement_labels,
+    valid_replacement_mode,
+)
 
 MAX_BYTES = 2 * 1024 * 1024
 MAX_NODES = 30_000
@@ -464,8 +470,37 @@ def _analysis(raw, extension, digest):
     return surfaces, setters, serialize, signature, preview, findings
 
 
-def _independent_expected_signature(raw, extension, surfaces, findings, choices, original):
+def _independent_expected_signature(
+    raw, extension, surfaces, findings, choices, original, replacement_mode,
+):
     """Derive expected structure from source, without the writer's mutated tree."""
+    expected_labels = {}
+    if replacement_mode == LABELS_MODE:
+        # Reconstruct the expectation locally instead of trusting the producer's plan.
+        category_names = {
+            'email': 'ПОЧТА', 'phone': 'ТЕЛЕФОН', 'inn': 'ИНН',
+            'snils': 'СНИЛС', 'person': 'ФИО', 'address': 'АДРЕС',
+            'passport': 'ПАСПОРТ', 'birthdate': 'ДАТА РОЖДЕНИЯ',
+            'account': 'СЧЁТ', 'organization': 'ОРГАНИЗАЦИЯ',
+            'ogrn': 'ОГРН', 'kpp': 'КПП', 'document': 'ДОКУМЕНТ',
+            'vehicle': 'ТРАНСПОРТ',
+        }
+        original_text = '\x00'.join(surface['text'] for surface in surfaces)
+        next_number = {}
+        pair_labels = {}
+        for finding in findings:
+            category, value = finding['category'], finding['value']
+            pair = (category, value)
+            label = pair_labels.get(pair)
+            if label is None:
+                number = next_number.get(category, 0) + 1
+                while f"[{category_names[category]} {number}]" in original_text:
+                    number += 1
+                label = f"[{category_names[category]} {number}]"
+                pair_labels[pair] = label
+                next_number[category] = number
+            expected_labels[finding['id']] = label
+
     replacements = {}
     for surface in surfaces:
         text = surface['text']
@@ -481,7 +516,9 @@ def _independent_expected_signature(raw, extension, surfaces, findings, choices,
         expected = list(text)
         for finding in reversed(spans):
             if choices[finding['id']] == 'redact':
-                expected[finding['local_start']:finding['local_end']] = list('[СКРЫТО]')
+                token = ('[СКРЫТО]' if replacement_mode == MASK_MODE
+                         else expected_labels[finding['id']])
+                expected[finding['local_start']:finding['local_end']] = list(token)
         replacements[surface['location']] = ''.join(expected)
 
     if extension == '.xml':
@@ -548,8 +585,15 @@ def _independent_expected_signature(raw, extension, surfaces, findings, choices,
 
 
 def _export(request):
-    _object(request, {'v', 'op', 'source_name', 'source_bytes_b64', 'source_sha256',
-                      'profile', 'manifest_digest', 'decisions', 'output_dir'})
+    fields = {'v', 'op', 'source_name', 'source_bytes_b64', 'source_sha256',
+              'profile', 'manifest_digest', 'decisions', 'output_dir'}
+    if not isinstance(request, dict) or set(request) not in (
+        fields, fields | {'replacement_mode'},
+    ):
+        _fail('INVALID_REQUEST', 'Неверный состав полей запроса.')
+    replacement_mode = request.get('replacement_mode', MASK_MODE)
+    if not valid_replacement_mode(replacement_mode):
+        _fail('INVALID_REQUEST', 'Неверный способ замены.')
     if (not isinstance(request['source_sha256'], str) or not SHA256.fullmatch(request['source_sha256'])
             or not isinstance(request['manifest_digest'], str)
             or not SHA256.fullmatch(request['manifest_digest'])):
@@ -569,11 +613,14 @@ def _export(request):
            for finding in findings):
         _fail('CONFLICTING_DECISIONS', 'Одинаковым значениям нужны одинаковые решения.')
     expected = _independent_expected_signature(raw, extension, surfaces, findings,
-                                               choices, signature())
+                                               choices, signature(), replacement_mode)
+    replacement_texts = (plan_replacement_labels(
+        findings, (surface['text'] for surface in surfaces),
+    ) if replacement_mode == LABELS_MODE else None)
     for surface, setter in zip(surfaces, setters):
         local = [dict(finding, start=finding['local_start'], end=finding['local_end'])
                  for finding in findings if finding['surface_id'] == surface['id']]
-        setter(_new_text(surface['text'], local, choices))
+        setter(_new_text(surface['text'], local, choices, replacement_texts))
     result = serialize()
     target_dir = request['output_dir']
     if not isinstance(target_dir, str) or not target_dir or not os.path.isabs(target_dir) or '\x00' in target_dir:

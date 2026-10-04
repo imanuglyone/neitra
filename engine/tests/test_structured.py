@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 from contextlib import contextmanager
+import hashlib
 from pathlib import Path
 import re
 import unittest
@@ -26,8 +27,9 @@ def analyze(name: str, source: bytes):
     return response
 
 
-def export_request(name: str, source: bytes, analysis, output_dir: str, action='redact'):
-    return {
+def export_request(name: str, source: bytes, analysis, output_dir: str,
+                   action='redact', **extra):
+    request = {
         'v': 3,
         'op': 'export',
         'source_name': name,
@@ -38,6 +40,8 @@ def export_request(name: str, source: bytes, analysis, output_dir: str, action='
         'decisions': [{'id': item['id'], 'action': action} for item in analysis['findings']],
         'output_dir': output_dir,
     }
+    request.update(extra)
+    return request
 
 
 @contextmanager
@@ -68,6 +72,101 @@ class StructuredProfileTest(unittest.TestCase):
                     self.assertTrue(response['ok'], response)
                     reopened = analyze(name, Path(response['output']['path']).read_bytes())
                     self.assertEqual(reopened['findings'], [])
+
+    def test_labels_v1_share_counters_across_surfaces_and_reserve_source_text(self):
+        cases = [
+            ('synthetic.xml',
+             ('<root existing="[ПОЧТА 1]" contact="same@example.test">'
+              'same@example.test other@example.test</root>').encode('utf-8'), 2, 1),
+            ('synthetic.csv',
+             'email,note\nrepeat@example.test,[ПОЧТА 1]\n'
+             'repeat@example.test,other@example.test\n'.encode('utf-8'), 2, 1),
+        ]
+        for name, source, repeated_count, distinct_count in cases:
+            with self.subTest(name=name):
+                report = analyze(name, source)
+                self.assertEqual(len(report['findings']), 3)
+                with scratch_directory() as directory:
+                    response = handle_structured(export_request(
+                        name, source, report, directory, replacement_mode='labels.v1',
+                    ))
+                    self.assertTrue(response['ok'], response)
+                    output = Path(response['output']['path']).read_bytes().decode('utf-8')
+                    self.assertEqual(output.count('[ПОЧТА 1]'), 1)
+                    self.assertEqual(output.count('[ПОЧТА 2]'), repeated_count)
+                    self.assertEqual(output.count('[ПОЧТА 3]'), distinct_count)
+                    selected = {item['value'] for item in report['findings']}
+                    for value in selected:
+                        self.assertNotIn(value, output)
+                    self.assertEqual(analyze(name, Path(response['output']['path']).read_bytes())['findings'], [])
+
+    def test_json_label_plan_avoids_existing_key_and_counts_kept_findings(self):
+        source = (
+            '{"[ПОЧТА 1]":"existing",'
+            '"first":"same@example.test","second":"same@example.test",'
+            '"third":"other@example.test","last":"keep@example.test"}'
+        ).encode('utf-8')
+        report = analyze('synthetic.json', source)
+        self.assertEqual([item['value'] for item in report['findings']], [
+            'keep@example.test', 'other@example.test',
+            'same@example.test', 'same@example.test',
+        ])
+        decisions = [
+            {'id': item['id'],
+             'action': 'keep' if item['value'] == 'keep@example.test' else 'redact'}
+            for item in report['findings']
+        ]
+        with scratch_directory() as directory:
+            request = export_request('synthetic.json', source, report, directory,
+                                     replacement_mode='labels.v1')
+            request['decisions'] = decisions
+            response = handle_structured(request)
+            self.assertTrue(response['ok'], response)
+            output = Path(response['output']['path']).read_text(encoding='utf-8')
+            self.assertIn('"[ПОЧТА 1]"', output)
+            self.assertIn('keep@example.test', output)
+            self.assertNotIn('same@example.test', output)
+            self.assertNotIn('other@example.test', output)
+            labels = re.findall(r'\[ПОЧТА ([2-9][0-9]*)\]', output)
+            self.assertEqual(len(labels), 3)
+            self.assertNotIn('[ПОЧТА 2]', output)
+            self.assertEqual(output.count('[ПОЧТА 3]'), 1)
+            self.assertEqual(output.count('[ПОЧТА 4]'), 2)
+            self.assertEqual(len(set(labels)), 2)
+            self.assertEqual(max(labels.count(label) for label in set(labels)), 2)
+            self.assertEqual(response['output']['source_sha256'], report['document']['sha256'])
+            self.assertEqual(response['output']['sha256'], hashlib.sha256(Path(response['output']['path']).read_bytes()).hexdigest())
+            reopened = analyze('synthetic.json', Path(response['output']['path']).read_bytes())
+            self.assertEqual([item['value'] for item in reopened['findings']], ['keep@example.test'])
+
+    def test_structured_label_oracle_rejects_a_forged_shared_plan(self):
+        source = b'<root contact="a@example.test"/>'
+        report = analyze('synthetic.xml', source)
+        forged = {item['id']: '[ПОЧТА 99]' for item in report['findings']}
+        with scratch_directory() as directory:
+            with patch.object(structured, 'plan_replacement_labels', return_value=forged):
+                response = handle_structured(export_request(
+                    'synthetic.xml', source, report, directory,
+                    replacement_mode='labels.v1',
+                ))
+            self.assertEqual(self.error_code(response), 'VERIFY_FAILED')
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_replacement_mode_rejects_custom_text_and_is_export_only(self):
+        source = b'{"email":"a@example.test"}'
+        report = analyze('synthetic.json', source)
+        with scratch_directory() as directory:
+            for value in (None, '[CUSTOM]', 'arbitrary', 1):
+                with self.subTest(value=value):
+                    self.assertEqual(self.error_code(handle_structured(export_request(
+                        'synthetic.json', source, report, directory,
+                        replacement_mode=value,
+                    ))), 'INVALID_REQUEST')
+        self.assertEqual(self.error_code(handle_structured({
+            'v': 3, 'op': 'analyze', 'source_name': 'synthetic.json',
+            'source_bytes_b64': base64.b64encode(source).decode('ascii'),
+            'replacement_mode': 'labels.v1',
+        })), 'INVALID_REQUEST')
 
     def test_xml_declared_legacy_encoding_exports_utf8(self):
         source = '<?xml version="1.0" encoding="windows-1251"?><r><PersonName>Анна</PersonName><count>42</count></r>'.encode('cp1251')
@@ -272,10 +371,14 @@ class StructuredProfileTest(unittest.TestCase):
         report = analyze('synthetic.xml', source)
         self.assertEqual(len(report['findings']), 1)
         with scratch_directory() as directory:
-            response = handle_structured(export_request('synthetic.xml', source, report, directory))
+            response = handle_structured(export_request(
+                'synthetic.xml', source, report, directory, replacement_mode='labels.v1',
+            ))
             self.assertTrue(response['ok'], response)
             output = Path(response['output']['path']).read_text(encoding='utf-8')
             self.assertIn('<CountryCode>RU</CountryCode>', output)
+            self.assertIn('<CountryCode>[АДРЕС 1]</CountryCode>', output)
+            self.assertEqual(response['output']['source_sha256'], report['document']['sha256'])
             self.assertEqual(response['output']['residual_findings'], 0)
 
     def test_failed_reopen_removes_staged_output(self):

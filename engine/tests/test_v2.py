@@ -49,6 +49,25 @@ def minimal_package(*extra: tuple[str, bytes]) -> bytes:
     ])
 
 
+def replacement_label_package() -> bytes:
+    content_types = TYPES.replace(
+        b"</Types>",
+        b'<Override PartName="/word/header1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/></Types>',
+    )
+    document_rels = b'''<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rHeader" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>
+</Relationships>'''
+    body = '''<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>
+<w:p><w:r><w:t>keep@example.invalid [ПОЧТА 1] same@example.invalid other@example.invalid</w:t></w:r></w:p>
+<w:sectPr><w:headerReference r:id="rHeader"/></w:sectPr></w:body></w:document>'''.encode("utf-8")
+    header = b'''<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>same@example.invalid</w:t></w:r></w:p></w:hdr>'''
+    return package([
+        ("[Content_Types].xml", content_types), ("_rels/.rels", RELS),
+        ("word/document.xml", body), ("word/_rels/document.xml.rels", document_rels),
+        ("word/header1.xml", header),
+    ])
+
+
 def expanded_word_package(*extra: tuple[str, bytes]) -> bytes:
     content_types = b'''<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
 <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
@@ -271,6 +290,21 @@ class V2ContractTests(unittest.TestCase):
         self.assertEqual(handle_v2({"v": 2, "op": "other"})["error"]["code"],
                          "UNKNOWN_OPERATION")
 
+    def test_replacement_mode_is_export_only_and_accepts_no_custom_text(self) -> None:
+        analysis = self.analyze()
+        for value in (None, "[CUSTOM]", "arbitrary", 1):
+            with self.subTest(value=value):
+                self.assertEqual(
+                    self.export(analysis, replacement_mode=value)["error"]["code"],
+                    "INVALID_REQUEST",
+                )
+        analyze_request = {
+            "v": 2, "op": "analyze", "source_name": self.source.name,
+            "source_bytes_b64": base64.b64encode(self.source.read_bytes()).decode("ascii"),
+            "replacement_mode": "labels.v1",
+        }
+        self.assertEqual(handle_v2(analyze_request)["error"]["code"], "INVALID_REQUEST")
+
     def test_snapshot_rejects_malformed_base64_oversize_and_traversal_names(self) -> None:
         malformed = handle_v2({
             "v": 2, "op": "analyze", "source_name": "synthetic.docx",
@@ -326,6 +360,46 @@ class V2ContractTests(unittest.TestCase):
         self.assertEqual(Path(result["path"]).read_text(encoding="utf-8"), "[СКРЫТО]")
         self.assertEqual(self.source.read_bytes(), original)
         self.assertEqual(len(list(self.target.iterdir())), 1)
+
+    def test_labels_v1_spans_docx_parts_and_reuses_exact_pairs(self) -> None:
+        raw = replacement_label_package()
+        self.source.write_bytes(raw)
+        analysis = self.analyze(raw)
+        self.assertTrue(analysis["ok"], analysis)
+        self.assertEqual([item["value"] for item in analysis["findings"]], [
+            "keep@example.invalid", "same@example.invalid", "other@example.invalid",
+            "same@example.invalid",
+        ])
+        result = self.export(
+            analysis, replacement_mode="labels.v1",
+            decisions=[{"id": item["id"],
+                        "action": "keep" if item["value"] == "keep@example.invalid" else "redact"}
+                        for item in analysis["findings"]],
+        )
+        self.assertTrue(result["ok"], result)
+        output = Path(result["output"]["path"]).read_text(encoding="utf-8")
+        self.assertEqual(output.count("[ПОЧТА 1]"), 1)
+        self.assertEqual(output.count("[ПОЧТА 2]"), 0)
+        self.assertEqual(output.count("[ПОЧТА 3]"), 2)
+        self.assertEqual(output.count("[ПОЧТА 4]"), 1)
+        self.assertIn("keep@example.invalid", output)
+        for value in ("same@example.invalid", "other@example.invalid"):
+            self.assertNotIn(value, output)
+        self.assertEqual(self.source.read_bytes(), raw)
+
+    def test_docx_label_oracle_rejects_a_forged_shared_plan(self) -> None:
+        raw = replacement_label_package()
+        self.source.write_bytes(raw)
+        analysis = self.analyze(raw)
+        forged = {item["id"]: "[ПОЧТА 99]" for item in analysis["findings"]}
+        with patch("neitra_engine.v2.plan_replacement_labels", return_value=forged):
+            result = self.export(
+                analysis, replacement_mode="labels.v1",
+                decisions=[{"id": item["id"], "action": "redact"}
+                            for item in analysis["findings"]],
+            )
+        self.assertEqual(result["error"]["code"], "VERIFY_FAILED")
+        self.assertEqual(list(self.target.iterdir()), [])
 
     def test_independent_projection_rebuilds_paragraph_and_split_run_ranges(self) -> None:
         body = b'''<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>

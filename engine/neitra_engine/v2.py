@@ -28,6 +28,12 @@ from .docx_minimal import (
     inspect_docx,
     verify_minimal_text_projection,
 )
+from .replacement_labels import (
+    LABELS_MODE,
+    MASK_MODE,
+    plan_replacement_labels,
+    valid_replacement_mode,
+)
 
 V = 2
 PROFILE = "docx.inventory-only.v1"
@@ -345,23 +351,27 @@ def _analyze(request: dict[str, Any]) -> dict[str, Any]:
 def _replace(
     text: str, spans: list[dict[str, Any]], findings: list[dict[str, Any]],
     choices: dict[str, str], part_offsets: dict[str, int],
+    replacement_texts: dict[str, str] | None = None,
 ) -> str:
     by_id = {span["id"]: span for span in spans}
-    edits: list[tuple[int, int, str]] = []
+    edits: list[tuple[int, int, str, str]] = []
     for finding in findings:
         span = by_id[finding["span_ids"][0]]
         path = span["location"]["part"].lstrip("/")
         if path not in part_offsets:
             _fail("SPAN_UNMAPPABLE", "Не удалось точно определить место находки.")
         edits.append((part_offsets[path] + span["start"],
-                      part_offsets[path] + span["end"], choices[finding["id"]]))
+                      part_offsets[path] + span["end"],
+                      choices[finding["id"]], finding["id"]))
     edits.sort()
     pieces: list[str] = []
     offset = 0
-    for start, end, action in edits:
+    for start, end, action, finding_id in edits:
         if start < offset or not (start < end <= len(text)):
             _fail("SPAN_UNMAPPABLE", "Не удалось точно определить место находки.")
-        pieces.extend((text[offset:start], "[СКРЫТО]" if action == "redact" else text[start:end]))
+        replacement = ("[СКРЫТО]" if replacement_texts is None
+                       else replacement_texts[finding_id])
+        pieces.extend((text[offset:start], replacement if action == "redact" else text[start:end]))
         offset = end
     pieces.append(text[offset:])
     return "".join(pieces)
@@ -371,6 +381,7 @@ def _independent_expected_output(
     source_text: str, spans: list[dict[str, Any]], findings: list[dict[str, Any]],
     choices: dict[str, str], source_segments: tuple[TextSegment, ...],
     source_texts: list[dict[str, Any]], manifest: dict[str, Any],
+    replacement_mode: str,
 ) -> str:
     """Rebuild part-local reviewed edits from the independently reopened DOCX map."""
     by_id = {span["id"]: span for span in spans}
@@ -395,7 +406,35 @@ def _independent_expected_output(
         joined_parts.append(value)
     if "".join(joined_parts) != source_text:
         _fail("VERIFY_FAILED", "Проверка исходной карты текста не пройдена.")
-    edits: list[tuple[int, int, str]] = []
+    # This verifier derives the expected label plan independently of the writer.
+    # Keep its category table and assignment loop separate from the shared planner.
+    expected_labels: dict[str, str] = {}
+    if replacement_mode == LABELS_MODE:
+        expected_names = {
+            "email": "ПОЧТА", "phone": "ТЕЛЕФОН", "inn": "ИНН",
+            "snils": "СНИЛС", "person": "ФИО", "address": "АДРЕС",
+            "passport": "ПАСПОРТ", "birthdate": "ДАТА РОЖДЕНИЯ",
+            "account": "СЧЁТ", "organization": "ОРГАНИЗАЦИЯ",
+            "ogrn": "ОГРН", "kpp": "КПП", "document": "ДОКУМЕНТ",
+            "vehicle": "ТРАНСПОРТ",
+        }
+        original_text = "\x00".join(item["text"] for item in source_texts)
+        counts: dict[str, int] = {}
+        pair_labels: dict[tuple[str, str], str] = {}
+        for item in findings:
+            category, value = item["category"], item["value"]
+            pair = (category, value)
+            label = pair_labels.get(pair)
+            if label is None:
+                number = counts.get(category, 0) + 1
+                while f"[{expected_names[category]} {number}]" in original_text:
+                    number += 1
+                label = f"[{expected_names[category]} {number}]"
+                pair_labels[pair] = label
+                counts[category] = number
+            expected_labels[item["id"]] = label
+
+    edits: list[tuple[int, int, str, str]] = []
     for finding in findings:
         span_ids = finding.get("span_ids")
         if not isinstance(span_ids, list) or len(span_ids) != 1 or span_ids[0] not in by_id:
@@ -447,14 +486,15 @@ def _independent_expected_output(
                 global_end - global_start != end - start or
                 source_text[global_start:global_end] != text_entry["text"][start:end]):
             _fail("VERIFY_FAILED", "Проверка карты текста не пройдена.")
-        edits.append((global_start, global_end, action))
+        edits.append((global_start, global_end, action, finding["id"]))
     ordered = sorted(edits)
     if any(ordered[index][0] < ordered[index - 1][1] for index in range(1, len(ordered))):
         _fail("VERIFY_FAILED", "Проверка карты текста не пройдена.")
     characters = list(source_text)
-    for start, end, action in reversed(ordered):
+    for start, end, action, finding_id in reversed(ordered):
         if action == "redact":
-            characters[start:end] = list("[СКРЫТО]")
+            token = "[СКРЫТО]" if replacement_mode == MASK_MODE else expected_labels[finding_id]
+            characters[start:end] = list(token)
         elif action != "keep":
             _fail("VERIFY_FAILED", "Проверка карты текста не пройдена.")
     return "".join(characters)
@@ -498,7 +538,7 @@ def _write_verified_txt(
     directory: Path, source_raw: bytes, source_hash: str, source_text: str,
     source_segments: tuple[TextSegment, ...], source_texts: list[dict[str, Any]], result: str,
     spans: list[dict[str, Any]], findings: list[dict[str, Any]], choices: dict[str, str],
-    manifest: dict[str, Any],
+    manifest: dict[str, Any], replacement_mode: str,
 ) -> tuple[Path, str, int]:
     staged: Path | None = None
     published: Path | None = None
@@ -523,7 +563,8 @@ def _write_verified_txt(
         if projected != source_text or projected_segments != source_segments:
             _fail("VERIFY_FAILED", "Проверка исходной карты текста не пройдена.")
         expected = _independent_expected_output(
-            projected, spans, findings, choices, projected_segments, source_texts, manifest,
+            projected, spans, findings, choices, projected_segments, source_texts,
+            manifest, replacement_mode,
         )
         # A new UTF-8 parse is intentionally independent of the DOCX reader.
         checked = staged.read_bytes()
@@ -570,9 +611,16 @@ def _write_verified_txt(
 
 
 def _export(request: dict[str, Any]) -> dict[str, Any]:
-    _object(request, {"v", "op", "source_name", "source_bytes_b64",
-                      "source_sha256", "manifest_digest", "output_dir",
-                      "output_profile", "decisions"})
+    fields = {"v", "op", "source_name", "source_bytes_b64",
+              "source_sha256", "manifest_digest", "output_dir",
+              "output_profile", "decisions"}
+    if not isinstance(request, dict) or set(request) not in (
+        fields, fields | {"replacement_mode"},
+    ):
+        _fail("INVALID_REQUEST", "Некорректные поля запроса.")
+    replacement_mode = request.get("replacement_mode", MASK_MODE)
+    if not valid_replacement_mode(replacement_mode):
+        _fail("INVALID_REQUEST", "Некорректный способ замены.")
     source_hash = _hash(request["source_sha256"])
     manifest_digest = _hash(request["manifest_digest"])
     if request["output_profile"] != OUTPUT_PROFILE:
@@ -596,13 +644,17 @@ def _export(request: dict[str, Any]) -> dict[str, Any]:
     target_dir = _absolute(request["output_dir"])
     if not target_dir.is_dir():
         _fail("INVALID_OUTPUT_DIR", "Папка результата недоступна.")
+    replacement_texts = (plan_replacement_labels(
+        findings, (item["text"] for item in texts),
+    ) if replacement_mode == LABELS_MODE else None)
     replacement = _replace(
         inspection.text, spans, findings, choices,
         {part.path: part.logical_start for part in inspection.text_parts},
+        replacement_texts,
     )
     target, digest, residual = _write_verified_txt(
         target_dir, raw, source_hash, inspection.text, inspection.segments, texts, replacement,
-        spans, findings, choices, manifest,
+        spans, findings, choices, manifest, replacement_mode,
     )
     check = {
         "status": "passed", "source_sha256": source_hash,
