@@ -94,6 +94,6 @@ if ($LASTEXITCODE -ne 0) { throw 'Cargo.lock changed during build' }
 
 ## Текущий проверенный кандидат
 
-Windows x64 run [37125799996](https://github.com/imanuglyone/neitra/actions/runs/37125799996) и Engine run [37125799992](https://github.com/imanuglyone/neitra/actions/runs/37125799992) прошли на commit `7c0a0da94884b04f905e806a52696b9bbb89f467`. В них запущено 90 Python-проверок (89 успешных, одна пропущена на Windows) и 45 Rust-проверок. Это диагностическая CI-проверка, а не ручная приёмка GUI на целевом компьютере.
+[Windows CI #41](https://github.com/imanuglyone/neitra/actions/runs/37179637506) и [Engine CI #37](https://github.com/imanuglyone/neitra/actions/runs/37179637504) — success на исходном commit `ba6b7ca193e12406d8c7da60170db8f7853a177c`. 100 Python-проверок (99 PASS, 1 POSIX-only skip), 49 Rust-проверок; frontend, frozen/installed sidecar для пяти форматов и двух режимов замен, NSIS установка/обновление значков/ярлыки/удаление прошли. Это диагностическая CI-проверка, а не ручная приёмка GUI на целевом компьютере.
 
-Артефакт Windows run — неподписанный диагностический установщик; ссылка доступна до 10 октября 2026 года. Описание ограничений пакета и ручной проверки — в [DELIVERY.md](../installer/DELIVERY.md) и [WINDOWS_SMOKE.md](../project/WINDOWS_SMOKE.md).
+Артефакт Windows run — неподписанный диагностический установщик; ссылка доступна до 11 октября 2026 года. Описание ограничений пакета и ручной проверки — в [DELIVERY.md](../installer/DELIVERY.md) и [WINDOWS_SMOKE.md](../project/WINDOWS_SMOKE.md).
