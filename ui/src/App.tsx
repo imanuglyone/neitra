@@ -6,6 +6,8 @@ import {
 } from 'lucide-react'
 import { categoryNames, type AnalyzeResult, type AnalyzeV2, type AnalyzeStructured, type AnalyzeV4, type Category, type Decision, type FileEntry, type Finding, type ManualRedaction, type ReplacementMode } from './types'
 import { buildReplacementLabels } from './replacementLabels'
+import MotionScene from './MotionScene'
+import { persistMotionPreference, readMotionPreference, type MotionPreference } from './motionPreferences'
 import { chooseFiles, chooseOutputDirectory, confirmBinaryLoss, confirmDocxLoss, demoAnalyze, desktop, engineRequest, readPreview, readVerifiedBinaryOutput, readVerifiedOutput } from './transport'
 import { getSelectionOffsets, makeManualFinding, manualFindingId, readManualSelection, setTextSelection, validateManualRange, type SelectionSurface } from './manualSelection'
 
@@ -194,7 +196,11 @@ function binaryLossText(name: string): string {
 }
 
 function scrollBehavior(): ScrollBehavior {
-  return window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth'
+  const preference = document.documentElement.dataset.motion
+  const motionPreference = preference === 'full' || preference === 'minimal' || preference === 'off'
+    ? preference
+    : readMotionPreference()
+  return motionPreference === 'full' && !window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'smooth' : 'auto'
 }
 
 function docxView(result: AnalyzeV2): { preview: string; findings: Finding[] } {
@@ -344,10 +350,15 @@ export function FindingCard({ finding, decision, onDecision, onShow, onRemove, a
   finding: Finding; decision?: Decision; onDecision: (action: Decision) => void
   onShow: () => void; onRemove?: () => void; active: boolean; previewAvailable: boolean; repeatCount?: number
 }) {
+  const [feedback, setFeedback] = useState<{ action: Decision; version: number } | null>(null)
   const index = finding.context.indexOf(finding.value)
   const context = index >= 0 ? <>
     {finding.context.slice(0, index)}<strong>{finding.value}</strong>{finding.context.slice(index + finding.value.length)}
   </> : finding.context
+  const chooseDecision = (action: Decision) => {
+    onDecision(action)
+    setFeedback(previous => ({ action, version: (previous?.version ?? 0) + 1 }))
+  }
   return (
     <article id={active ? 'active-finding-card' : undefined} aria-current={active ? 'true' : undefined}
       className={`finding-card ${decision ? 'is-reviewed' : ''} ${active ? 'is-active' : ''}`}>
@@ -369,11 +380,13 @@ export function FindingCard({ finding, decision, onDecision, onShow, onRemove, a
         <Trash2 size={14} /> Удалить ручное выделение
       </button>}
       <div className="decision-row" role="group" aria-label={`Решение: ${finding.value}`}>
-        <button type="button" className={decision === 'redact' ? 'decision selected-redact' : 'decision'} onClick={() => onDecision('redact')} aria-pressed={decision === 'redact'}>
+        <button type="button" className={decision === 'redact' ? 'decision selected-redact' : 'decision'} onClick={() => chooseDecision('redact')} aria-pressed={decision === 'redact'}>
           <LockKeyhole size={14} /> Скрыть
+          {feedback?.action === 'redact' && <span key={feedback.version} className="motion-feedback" aria-hidden="true">Скрыто</span>}
         </button>
-        <button type="button" className={decision === 'keep' ? 'decision selected-keep' : 'decision'} onClick={() => onDecision('keep')} aria-pressed={decision === 'keep'}>
+        <button type="button" className={decision === 'keep' ? 'decision selected-keep' : 'decision'} onClick={() => chooseDecision('keep')} aria-pressed={decision === 'keep'}>
           <Check size={15} /> Оставить
+          {feedback?.action === 'keep' && <span key={feedback.version} className="motion-feedback" aria-hidden="true">Оставлено</span>}
         </button>
       </div>
     </article>
@@ -383,6 +396,7 @@ export function FindingCard({ finding, decision, onDecision, onShow, onRemove, a
 export default function App() {
   const [theme, setTheme] = useState<Theme>(savedTheme)
   const [textSize, setTextSize] = useState<TextSize>(savedTextSize)
+  const [motionPreference, setMotionPreference] = useState<MotionPreference>(readMotionPreference)
   const [page, setPage] = useState<Page>('work')
   const [items, setItems] = useState<FileEntry[]>([])
   const [selected, setSelected] = useState<string | null>(null)
@@ -424,6 +438,11 @@ export default function App() {
       // Text size still works when local storage is unavailable.
     }
   }, [textSize])
+
+  useEffect(() => {
+    document.documentElement.dataset.motion = motionPreference
+    persistMotionPreference(motionPreference)
+  }, [motionPreference])
 
   const addPaths = useCallback((paths: string[]) => {
     if (!paths.length) return
@@ -923,7 +942,7 @@ export default function App() {
   }
 
   return (
-    <div className={`app-shell${page !== 'work' ? ' app-shell-secondary' : ''}${page === 'work' && !active ? ' app-shell-empty' : ''}`} onDragOver={event => { if (!desktop) { event.preventDefault(); setDragging(true) } }}
+    <div className={`app-shell${page !== 'work' ? ' app-shell-secondary' : ''}${page === 'work' && !active ? ' app-shell-empty' : ''}`} data-page={page} onDragOver={event => { if (!desktop) { event.preventDefault(); setDragging(true) } }}
       onDragLeave={event => { if (!desktop && !event.currentTarget.contains(event.relatedTarget as Node)) setDragging(false) }}
       onDrop={event => { if (!desktop) { event.preventDefault(); setDragging(false); addBrowserFiles(event.dataTransfer.files) } }}>
       <input ref={input} type="file" accept=".txt,.docx,.xml,.csv,.json,.pdf,.xlsx,.png,.jpg,.jpeg,text/plain" multiple hidden onChange={event => { if (event.target.files) addBrowserFiles(event.target.files); event.target.value = '' }} />
@@ -942,10 +961,10 @@ export default function App() {
         </nav>
         <div className="sidebar-spacer" />
         <div className="sidebar-note"><span className="note-icon"><LockKeyhole size={17} /></span><strong>Локальная обработка</strong><p>TXT, DOCX, XML, CSV, JSON, PDF, XLSX и изображения обрабатываются на этом устройстве.</p></div>
-        <div className="sidebar-bottom"><span>Интерфейс 0.2.0</span><span className="sidebar-dot" /> <span>{desktop ? 'Настольная версия' : 'Демо интерфейса'}</span></div>
+        <div className="sidebar-bottom"><span>Интерфейс 0.2.1</span><span className="sidebar-dot" /> <span>{desktop ? 'Настольная версия' : 'Демо интерфейса'}</span></div>
       </aside>
 
-      <main className="workspace">
+      <main className="workspace" data-page={page}>
         <header className="topbar">
           <div className="command-title">
             <span className="command-kicker">{page === 'work' ? active ? 'ТЕКУЩИЙ ДОКУМЕНТ' : 'ЛОКАЛЬНОЕ РАБОЧЕЕ ПРОСТРАНСТВО' : page === 'home' ? 'ЛОКАЛЬНОЕ РАБОЧЕЕ ПРОСТРАНСТВО' : 'РАБОЧЕЕ ПРОСТРАНСТВО'}</span>
@@ -959,7 +978,7 @@ export default function App() {
 
         {globalError && <div role="alert" className="global-error"><AlertCircle size={17} />{globalError}<button onClick={() => setGlobalError('')} aria-label="Закрыть сообщение"><X size={16} /></button></div>}
 
-        {(page === 'work' || page === 'home') && <div className="work-content">
+        {(page === 'work' || page === 'home') && <div key={page} className="work-content motion-page">
           {page === 'home' || items.length === 0 ? <div className="empty-stage">
             <section className={`drop-area ${dragging ? 'drop-active' : ''}`} aria-label="Добавление документов">
               <div className="empty-intro">
@@ -974,7 +993,7 @@ export default function App() {
               </div>
               <div className="prism-stage">
                 <div className="prism-halo" aria-hidden="true" />
-                <img className="prism-art" src="/neitra-prism.svg" alt="" aria-hidden="true" />
+                <MotionScene />
                 <div className="prism-caption"><span className="prism-caption-icon"><LockKeyhole size={16} /></span><span><strong>Под вашим контролем</strong><small>Сохранение — только после проверки</small></span></div>
               </div>
             </section>
@@ -993,11 +1012,11 @@ export default function App() {
               </button>)}
             </div>
 
-            {active && <div className="document-panel">
+            {active && <div className="document-panel" aria-busy={active.status === 'analyzing' || active.status === 'exporting' ? true : undefined}>
               <div className="doc-toolbar"><div className="doc-icon"><FileText size={23} /></div><div className="doc-title"><strong title={active.name}>{active.name}</strong><span>{sizeLabel(active.size)}{active.size ? ' · ' : ''}{active.status === 'analyzing' ? 'Анализ…' : active.status === 'queued' ? 'Ожидает обработки' : active.status === 'unsupported' ? 'Формат не поддерживается' : active.status === 'error' ? 'Ошибка обработки' : active.status === 'exporting' ? 'Экспорт и проверка…' : active.status === 'exported' ? 'Результат создан' : `${findings.length} находок · ${unreviewed} без решения`}</span></div>
                 <button className="icon-button remove-button" aria-label={`Убрать ${active.name} из сеанса`} title="Убрать из сеанса" onClick={() => { decisionHistory.current.delete(active.key); setHistoryRevision(revision => revision + 1); setPendingBatchReview(null); setFilter('all'); setCategoryFilter('all'); setSearchQuery(''); setView('before'); setFindingPage(0); setFocusTarget(null); setItems(old => old.filter(item => item.key !== active.key)); setSelected(null) }}><Trash2 size={17} /></button>
               </div>
-              {(active.status === 'queued' || active.status === 'analyzing') && <div className="processing-state" role="status"><div className="spinner" /><strong>{active.status === 'queued' ? 'Ожидание очереди' : /\.docx$/i.test(active.name) ? 'Проверяем внутренние части DOCX' : 'Ищем находки в документе'}</strong><p>Обработка выполняется локально.</p></div>}
+              {(active.status === 'queued' || active.status === 'analyzing') && <div className="processing-state" data-state={active.status} role="status"><div className="spinner" /><strong>{active.status === 'queued' ? 'Ожидание очереди' : /\.docx$/i.test(active.name) ? 'Проверяем внутренние части DOCX' : 'Ищем находки в документе'}</strong><p>{active.status === 'queued' ? 'Анализ начнётся после завершения предыдущего файла.' : 'Обработка выполняется локально.'}</p></div>}
               {(active.status === 'unsupported' || active.status === 'error') && <div className="problem-state" role="alert"><AlertCircle size={24} /><strong>{active.status === 'unsupported' ? 'Профиль файла пока не поддерживается' : 'Не удалось обработать файл'}</strong><p>{active.error}</p><button className="button-secondary" onClick={addFiles}>Выбрать другой файл</button></div>}
               {(active.status === 'ready' || active.status === 'exporting' || active.status === 'exported') && <>
                 <div className="summary-band"><span className="summary-icon"><Search size={19} /></span><div><small>{active.result?.v === 2 && !active.result.texts.length ? 'ПОИСК НЕ ВЫПОЛНЕН' : active.result?.v === 2 && active.result.document.coverage === 'incomplete' || active.result?.v === 4 && active.result.document.coverage === 'incomplete' ? 'ПОИСК НЕПОЛНЫЙ' : 'ОБНАРУЖЕНО'}</small><strong>{active.result?.v === 2 && !active.result.texts.length ? '—' : `${findings.length} ${findings.length === 1 ? 'находка' : 'находок'}${active.result?.v === 2 && active.result.document.coverage === 'incomplete' || active.result?.v === 4 && active.result.document.coverage === 'incomplete' ? ' в проверенном тексте' : ''}`}</strong></div><span className="summary-divider" /><div><small>НУЖНО РЕШЕНИЕ</small><strong>{unreviewed}</strong></div><span className="summary-tag">{active.result?.v === 2 ? active.result.document.export_allowed ? 'DOCX · текст документа' : 'DOCX · неполная проверка' : active.result?.v === 3 ? `${active.name.split('.').pop()?.toUpperCase()} · поля документа` : active.result?.v === 4 ? `${active.name.split('.').pop()?.toUpperCase()} · профиль ${active.result.document.profile}` : 'TXT · текст документа'}</span></div>
@@ -1032,9 +1051,9 @@ export default function App() {
           {!desktop && <div className="demo-notice"><Info size={16} /> Демо интерфейса: показан только примерный план замен, экспорт недоступен. Для обработки и сохранения документов запустите настольное приложение.</div>}
         </div>}
 
-        {page === 'history' && <div className="secondary-page"><span className="eyebrow">ТЕКУЩИЙ СЕАНС</span><h1>Файлы и результаты</h1><p>Здесь видны только файлы, добавленные с момента запуска. Содержимое документов в истории интерфейса не записывается.</p>{items.length ? <div className="session-list">{items.map(item => <button key={item.key} onClick={() => { setSelected(item.key); setPage('work'); setFilter('all'); setCategoryFilter('all'); setSearchQuery(''); setView('before'); setFindingPage(0); setFocusTarget(null); setPendingBatchReview(null) }}><FileText size={19} /><span><strong>{item.name}</strong><small>{item.status === 'exported' ? 'Экспортирован' : item.status === 'ready' ? 'Ожидает проверки' : item.status === 'error' || item.status === 'unsupported' ? 'Требует внимания' : 'Обработка'}</small></span><ChevronRight size={18} /></button>)}</div> : <div className="secondary-empty"><Clock3 size={28} /><strong>В этом сеансе файлов пока нет</strong><button className="button-secondary" onClick={() => setPage('work')}>Перейти к обработке <ArrowRight size={16} /></button></div>}</div>}
-        {page === 'settings' && <div className="secondary-page"><span className="eyebrow">ПРЕДПОЧТЕНИЯ</span><h1>Настройки</h1><p>Параметры интерфейса для этого устройства.</p><section className="settings-card"><div><strong>Тема оформления</strong><span>Переключайте вручную в любое время.</span></div><button className="button-secondary" onClick={() => setTheme(theme === 'light' ? 'dark' : 'light')}>{theme === 'light' ? <Sun size={17} /> : <Moon size={17} />}{theme === 'light' ? 'Светлая' : 'Тёмная'}<ChevronDown size={16} /></button></section><section className="settings-card"><div><label htmlFor="text-size"><strong>Размер текста</strong></label><span>Увеличивает текст, кнопки и подписи во всём интерфейсе.</span></div><select id="text-size" className="text-size-select" value={textSize} onChange={event => setTextSize(event.target.value as TextSize)}><option value="comfortable">Комфортный</option><option value="large">Крупный</option><option value="largest">Очень крупный</option></select></section><section className="settings-card"><div><label htmlFor="replacement-mode"><strong>Замена при скрытии</strong></label><span>Метки остаются одинаковыми для точных повторов и нумеруются в исходном порядке. Режим виден в плане замен перед сохранением.</span></div><select id="replacement-mode" className="text-size-select" value={replacementMode} onChange={event => setReplacementMode(event.target.value as ReplacementMode)}><option value="labels.v1">Постоянные метки, например [ПОЧТА 1]</option><option value="mask">Общая метка [СКРЫТО]</option></select></section>{!desktop && <p className="settings-footnote">В демо можно посмотреть только план замен; экспорт недоступен.</p>}<section className="settings-card"><div><strong>Профиль обработки</strong><span>TXT UTF-8; текст обычных DOCX; поля XML, CSV и JSON; PDF, XLSX и изображения через ограниченные профили OCR. Непроверенные части отмечаются отдельно.</span></div><span className="settings-value">TXT · DOCX · XML · CSV · JSON · PDF · XLSX · PNG/JPEG</span></section><p className="settings-footnote">Тема и размер текста хранятся локально в браузерном хранилище интерфейса. Содержимое документов туда не записывается.</p></div>}
-        {page === 'help' && <div className="secondary-page"><span className="eyebrow">СПРАВКА</span><h1>Как проверить документ</h1><p>Доступны TXT, DOCX, XML, CSV, JSON, PDF, XLSX, PNG и JPEG. PDF и изображения показываются как распознанный текст; OCR может ошибаться. Результат PDF заново создаётся из изображений страниц, а свойства книги XLSX могут быть удалены.</p><div className="help-grid"><section><FilePlus2 size={22} /><strong>1. Добавьте файлы</strong><p>Выберите несколько файлов{desktop ? ' TXT, DOCX, XML, CSV, JSON, PDF, XLSX, PNG или JPEG.' : ' TXT или перетащите их в окно.'}</p></section><section><ListFilter size={22} /><strong>2. Найдите и решите</strong><p>Ищите по тексту и выбирайте категорию. Решение для точного повтора применяется к автоматическим находкам. Ручные выделения обрабатываются отдельно; Ctrl+Z отменяет последнее действие, Ctrl+Y или Ctrl+Shift+Z возвращает его.</p></section><section><FileCheck2 size={22} /><strong>3. Создайте результат</strong><p>По умолчанию скрытые значения заменяются постоянными метками, например [ПОЧТА 1]. В настройках можно выбрать общую метку [СКРЫТО]. Перед сохранением просмотрите план; настольная версия повторно проверит новый файл и сообщит о потерях.</p></section></div><div className="help-note"><AlertCircle size={19} />Автоматический поиск и OCR могут пропустить данные. Перед передачей результата другому получателю просмотрите его целиком.</div><button className="button-primary" onClick={() => setPage('work')}><ArrowLeft size={17} /> К обработке</button></div>}
+        {page === 'history' && <div key={page} className="secondary-page motion-page"><span className="eyebrow">ТЕКУЩИЙ СЕАНС</span><h1>Файлы и результаты</h1><p>Здесь видны только файлы, добавленные с момента запуска. Содержимое документов в истории интерфейса не записывается.</p>{items.length ? <div className="session-list">{items.map(item => <button key={item.key} onClick={() => { setSelected(item.key); setPage('work'); setFilter('all'); setCategoryFilter('all'); setSearchQuery(''); setView('before'); setFindingPage(0); setFocusTarget(null); setPendingBatchReview(null) }}><FileText size={19} /><span><strong>{item.name}</strong><small>{item.status === 'exported' ? 'Экспортирован' : item.status === 'ready' ? 'Ожидает проверки' : item.status === 'error' || item.status === 'unsupported' ? 'Требует внимания' : 'Обработка'}</small></span><ChevronRight size={18} /></button>)}</div> : <div className="secondary-empty"><Clock3 size={28} /><strong>В этом сеансе файлов пока нет</strong><button className="button-secondary" onClick={() => setPage('work')}>Перейти к обработке <ArrowRight size={16} /></button></div>}</div>}
+        {page === 'settings' && <div key={page} className="secondary-page motion-page"><span className="eyebrow">ПРЕДПОЧТЕНИЯ</span><h1>Настройки</h1><p>Параметры интерфейса для этого устройства.</p><section className="settings-card"><div><strong>Тема оформления</strong><span>Переключайте вручную в любое время.</span></div><button className="button-secondary" onClick={() => setTheme(theme === 'light' ? 'dark' : 'light')}>{theme === 'light' ? <Sun size={17} /> : <Moon size={17} />}{theme === 'light' ? 'Светлая' : 'Тёмная'}<ChevronDown size={16} /></button></section><section className="settings-card"><div><label htmlFor="text-size"><strong>Размер текста</strong></label><span>Увеличивает текст, кнопки и подписи во всём интерфейсе.</span></div><select id="text-size" className="text-size-select" value={textSize} onChange={event => setTextSize(event.target.value as TextSize)}><option value="comfortable">Комфортный</option><option value="large">Крупный</option><option value="largest">Очень крупный</option></select></section><section className="settings-card"><div><label htmlFor="motion-preference"><strong>Анимации интерфейса</strong></label><span>Настройте движение интерфейса. Ограничение в настройках системы всегда имеет приоритет.</span></div><select id="motion-preference" className="text-size-select motion-preference-select" aria-label="Анимации интерфейса" value={motionPreference} onChange={event => setMotionPreference(event.target.value as MotionPreference)}><option value="full">Плавные</option><option value="minimal">Минимальные</option><option value="off">Без анимаций</option></select></section><section className="settings-card"><div><label htmlFor="replacement-mode"><strong>Замена при скрытии</strong></label><span>Метки остаются одинаковыми для точных повторов и нумеруются в исходном порядке. Режим виден в плане замен перед сохранением.</span></div><select id="replacement-mode" className="text-size-select" value={replacementMode} onChange={event => setReplacementMode(event.target.value as ReplacementMode)}><option value="labels.v1">Постоянные метки, например [ПОЧТА 1]</option><option value="mask">Общая метка [СКРЫТО]</option></select></section>{!desktop && <p className="settings-footnote">В демо можно посмотреть только план замен; экспорт недоступен.</p>}<section className="settings-card"><div><strong>Профиль обработки</strong><span>TXT UTF-8; текст обычных DOCX; поля XML, CSV и JSON; PDF, XLSX и изображения через ограниченные профили OCR. Непроверенные части отмечаются отдельно.</span></div><span className="settings-value">TXT · DOCX · XML · CSV · JSON · PDF · XLSX · PNG/JPEG</span></section><p className="settings-footnote">Тема, размер текста и настройка анимаций хранятся локально в браузерном хранилище интерфейса. Содержимое документов туда не записывается.</p></div>}
+        {page === 'help' && <div key={page} className="secondary-page motion-page"><span className="eyebrow">СПРАВКА</span><h1>Как проверить документ</h1><p>Доступны TXT, DOCX, XML, CSV, JSON, PDF, XLSX, PNG и JPEG. PDF и изображения показываются как распознанный текст; OCR может ошибаться. Результат PDF заново создаётся из изображений страниц, а свойства книги XLSX могут быть удалены.</p><div className="help-grid"><section><FilePlus2 size={22} /><strong>1. Добавьте файлы</strong><p>Выберите несколько файлов{desktop ? ' TXT, DOCX, XML, CSV, JSON, PDF, XLSX, PNG или JPEG.' : ' TXT или перетащите их в окно.'}</p></section><section><ListFilter size={22} /><strong>2. Найдите и решите</strong><p>Ищите по тексту и выбирайте категорию. Решение для точного повтора применяется к автоматическим находкам. Ручные выделения обрабатываются отдельно; Ctrl+Z отменяет последнее действие, Ctrl+Y или Ctrl+Shift+Z возвращает его.</p></section><section><FileCheck2 size={22} /><strong>3. Создайте результат</strong><p>По умолчанию скрытые значения заменяются постоянными метками, например [ПОЧТА 1]. В настройках можно выбрать общую метку [СКРЫТО]. Перед сохранением просмотрите план; настольная версия повторно проверит новый файл и сообщит о потерях.</p></section></div><div className="help-note"><AlertCircle size={19} />Автоматический поиск и OCR могут пропустить данные. Перед передачей результата другому получателю просмотрите его целиком.</div><button className="button-primary" onClick={() => setPage('work')}><ArrowLeft size={17} /> К обработке</button></div>}
       </main>
 
       {page === 'work' && active && <aside className="inspector" aria-label="Панель находок">

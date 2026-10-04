@@ -1,6 +1,10 @@
 import React, { Component, lazy, Suspense, type ErrorInfo, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import './styles.css'
+import './motion.css'
+import { initializeMotionPreference } from './motionPreferences'
+
+initializeMotionPreference()
 
 type StartupState = { failed: boolean; diagnostic: string }
 
@@ -14,7 +18,7 @@ function localDiagnostic(error: Error, componentStack: string): string {
     .filter((name): name is string => Boolean(name))
     .slice(0, 8)
   return [
-    'Версия: 0.1.4',
+    'Версия: 0.2.1',
     `Тип ошибки: ${errorName}`,
     `Файл: ${frame ? `${frame[1]}:${frame[2]}:${frame[3]}` : 'недоступен'}`,
     `Компоненты: ${components.length ? components.join(' → ') : 'недоступны'}`,

@@ -1,0 +1,420 @@
+/* Motion and visual polish for the Neitra workspace. Keep the illustration
+   self-contained so its frame remains clear when motion is reduced or off. */
+
+.motion-page {
+  transform-origin: top center;
+}
+
+.motion-scene {
+  position: relative;
+  z-index: 1;
+  display: block;
+  width: min(100%, 300px);
+  max-height: 264px;
+  overflow: visible;
+  color: var(--violet);
+  filter: drop-shadow(0 10px 19px rgba(76, 52, 143, .12));
+  user-select: none;
+  pointer-events: none;
+}
+
+.motion-scene-art {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: 264px;
+  aspect-ratio: 7 / 5;
+  overflow: visible;
+}
+
+.prism-stage {
+  min-height: 280px;
+  padding-bottom: 34px;
+}
+
+:root[data-theme="dark"] .motion-scene {
+  filter: drop-shadow(0 12px 20px rgba(0, 0, 0, .22));
+}
+
+:root[data-theme="dark"] .motion-scene-glow {
+  opacity: .76;
+}
+
+.motion-orbit {
+  fill: none;
+  stroke: color-mix(in srgb, var(--violet) 34%, transparent);
+  stroke-width: 1.2;
+  stroke-dasharray: 2 7;
+  vector-effect: non-scaling-stroke;
+}
+
+.motion-orbit-dot {
+  fill: var(--violet);
+  filter: drop-shadow(0 2px 4px color-mix(in srgb, var(--violet) 45%, transparent));
+  transform-box: view-box;
+  transform-origin: center;
+}
+
+.motion-document,
+.motion-result,
+.motion-shield {
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.motion-document,
+.motion-result {
+  filter: drop-shadow(0 5px 8px rgba(58, 39, 115, .13));
+}
+
+.motion-shield {
+  filter: drop-shadow(0 4px 8px color-mix(in srgb, var(--violet) 28%, transparent));
+}
+
+.motion-flow {
+  fill: none;
+  stroke: var(--violet);
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-dasharray: 7 6;
+}
+
+.motion-scan {
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.motion-glyph {
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.motion-reveal {
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.motion-feedback {
+  position: absolute;
+  z-index: 2;
+  top: -10px;
+  right: 5px;
+  padding: 3px 7px;
+  border: 1px solid color-mix(in srgb, var(--violet) 28%, var(--border));
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--violet-strong);
+  box-shadow: 0 4px 12px rgba(47, 33, 93, .12);
+  font-size: .68rem;
+  font-weight: 800;
+  line-height: 1.2;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+}
+
+.decision:not(.selected-redact):not(.selected-keep) .motion-feedback {
+  display: none;
+}
+
+.decision {
+  position: relative;
+  transition-property: color, background-color, border-color, box-shadow, transform;
+  transition-duration: 180ms;
+  transition-timing-function: cubic-bezier(.2, .7, .25, 1);
+}
+
+.decision.selected-redact {
+  box-shadow: inset 0 -2px var(--violet), 0 3px 9px rgba(83, 54, 159, .12);
+}
+
+.decision.selected-keep {
+  box-shadow: inset 0 -2px var(--green), 0 3px 9px rgba(23, 107, 85, .1);
+}
+
+.nav-item,
+.button-primary,
+.button-secondary,
+.button-quiet,
+.icon-button,
+.theme-control,
+.file-chip,
+.next-unreviewed,
+.hide-pending-button,
+.segmented button,
+.filter-line button {
+  transition-property: color, background-color, border-color, box-shadow, filter, transform;
+  transition-duration: 170ms;
+  transition-timing-function: cubic-bezier(.2, .7, .25, 1);
+}
+
+.nav-item:hover:not(.active),
+.button-secondary:hover:not(:disabled),
+.icon-button:hover,
+.theme-control:hover,
+.next-unreviewed:hover:not(:disabled) {
+  transform: translateY(-1px);
+}
+
+button:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+button:active:hover:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.status-dot.analyzing,
+.status-dot.exporting {
+  animation: motion-status-pulse 1.25s ease-in-out infinite;
+}
+
+/* The page and scene entrance is finite; the longest decorative pass is one
+   orbit that settles after 3.6 seconds. */
+.motion-page {
+  animation: motion-page-enter 360ms cubic-bezier(.2, .75, .25, 1) both;
+}
+
+.motion-page .drop-area {
+  animation: motion-panel-enter 420ms cubic-bezier(.2, .75, .25, 1) both;
+}
+
+.motion-page .steps-row > .step-card {
+  animation: motion-card-enter 300ms cubic-bezier(.2, .75, .25, 1) both;
+}
+
+.motion-page .steps-row > .step-card:nth-child(1) {
+  animation-delay: 460ms;
+}
+
+.motion-page .steps-row > .step-card:nth-child(2) {
+  animation-delay: 520ms;
+}
+
+.motion-page .steps-row > .step-card:nth-child(3) {
+  animation-delay: 580ms;
+}
+
+.motion-page .motion-orbit {
+  animation: motion-fade-in 380ms ease-out both;
+}
+
+.motion-page .motion-orbit-dot {
+  animation: motion-orbit-once 3600ms cubic-bezier(.2, .65, .3, 1) both;
+}
+
+.motion-page .motion-document {
+  animation: motion-document-enter 380ms cubic-bezier(.2, .75, .25, 1) 70ms both;
+}
+
+.motion-page .motion-result {
+  animation: motion-result-enter 400ms cubic-bezier(.2, .75, .25, 1) 430ms both;
+}
+
+.motion-page .motion-flow {
+  animation: motion-flow-draw 850ms ease-out 360ms both;
+}
+
+.motion-page .motion-shield {
+  animation: motion-shield-enter 390ms cubic-bezier(.2, .75, .25, 1) 780ms both;
+}
+
+.motion-page .motion-scan {
+  animation: motion-scan-pass 700ms ease-out 760ms both;
+}
+
+.motion-page .motion-glyph {
+  animation: motion-glyph-enter 300ms cubic-bezier(.2, .75, .25, 1) 1080ms both;
+}
+
+.motion-page .motion-reveal {
+  animation: motion-reveal-in 360ms ease-out 900ms both;
+}
+
+.motion-feedback {
+  animation: motion-feedback-pop 680ms cubic-bezier(.2, .7, .25, 1) both;
+}
+
+@keyframes motion-page-enter {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes motion-panel-enter {
+  from { opacity: .75; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes motion-card-enter {
+  from { opacity: 0; transform: translateY(5px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes motion-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes motion-orbit-once {
+  to { transform: rotate(360deg); }
+}
+
+@keyframes motion-document-enter {
+  from { opacity: .55; transform: translateY(4px) rotate(-1deg); }
+  to { opacity: 1; transform: translateY(0) rotate(0); }
+}
+
+@keyframes motion-result-enter {
+  from { opacity: .5; transform: translateY(4px) rotate(.7deg); }
+  to { opacity: 1; transform: translateY(0) rotate(0); }
+}
+
+@keyframes motion-flow-draw {
+  from { opacity: .25; stroke-dashoffset: 24; }
+  to { opacity: .9; stroke-dashoffset: 0; }
+}
+
+@keyframes motion-shield-enter {
+  from { opacity: .45; transform: scale(.94); }
+  to { opacity: 1; transform: scale(1); }
+}
+
+@keyframes motion-scan-pass {
+  0% { opacity: 0; transform: translateY(2px); }
+  35% { opacity: .48; }
+  100% { opacity: .16; transform: translateY(0); }
+}
+
+@keyframes motion-glyph-enter {
+  from { opacity: .3; transform: scale(.92); }
+  to { opacity: 1; transform: scale(1); }
+}
+
+@keyframes motion-reveal-in {
+  from { opacity: .35; transform: scale(.97); }
+  to { opacity: 1; transform: scale(1); }
+}
+
+@keyframes motion-feedback-pop {
+  0% { opacity: 0; transform: translateY(3px) scale(.96); }
+  22% { opacity: 1; transform: translateY(0) scale(1); }
+  68% { opacity: 1; transform: translateY(0) scale(1); }
+  100% { opacity: 0; transform: translateY(-2px) scale(.98); }
+}
+
+@keyframes motion-status-pulse {
+  0%, 100% { box-shadow: 0 0 0 3px var(--violet-wash); opacity: 1; }
+  50% { box-shadow: 0 0 0 6px color-mix(in srgb, var(--violet-wash) 38%, transparent); opacity: .72; }
+}
+
+@media (max-width: 620px) {
+  .prism-stage {
+    min-height: 250px;
+    padding-bottom: 40px;
+  }
+
+  .motion-scene {
+    width: min(100%, 220px);
+    max-height: 204px;
+  }
+}
+
+/* Minimal keeps short opacity cues. It removes rotation, translation, scaling,
+   status loops, and all other transitions across the application. */
+:root[data-motion="minimal"] *,
+:root[data-motion="minimal"] *::before,
+:root[data-motion="minimal"] *::after {
+  animation: none !important;
+  transition-property: opacity !important;
+  transition-duration: 160ms !important;
+  transition-delay: 0ms !important;
+  transform: none !important;
+  scroll-behavior: auto !important;
+}
+
+:root[data-motion="minimal"] .motion-page {
+  animation: motion-page-fade 260ms ease-out both !important;
+}
+
+:root[data-motion="minimal"] .motion-feedback {
+  animation: motion-feedback-fade 620ms ease-out both !important;
+}
+
+@keyframes motion-page-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes motion-feedback-fade {
+  0%, 100% { opacity: 0; }
+  22%, 68% { opacity: 1; }
+}
+
+/* Off means immediate state changes and no transforms, including hover and
+   press feedback. The illustration remains at its authored static frame. */
+:root[data-motion="off"] *,
+:root[data-motion="off"] *::before,
+:root[data-motion="off"] *::after {
+  animation: none !important;
+  transition: none !important;
+  transform: none !important;
+  scroll-behavior: auto !important;
+}
+
+/* Browser-level reduced motion takes precedence over the app preference. */
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto !important; }
+
+  :root .motion-page,
+  :root .motion-page .drop-area,
+  :root .motion-page .steps-row > .step-card,
+  :root .motion-page .steps-row > .step-card:nth-child(1),
+  :root .motion-page .steps-row > .step-card:nth-child(2),
+  :root .motion-page .steps-row > .step-card:nth-child(3),
+  :root .motion-page .motion-orbit,
+  :root .motion-page .motion-orbit-dot,
+  :root .motion-page .motion-document,
+  :root .motion-page .motion-result,
+  :root .motion-page .motion-flow,
+  :root .motion-page .motion-shield,
+  :root .motion-page .motion-scan,
+  :root .motion-page .motion-glyph,
+  :root .motion-page .motion-reveal,
+  :root .motion-feedback,
+  :root[data-motion="minimal"] .motion-page,
+  :root[data-motion="minimal"] .motion-feedback {
+    animation: none !important;
+    transform: none !important;
+  }
+
+  .motion-page,
+  .motion-scene,
+  .motion-orbit,
+  .motion-orbit-dot,
+  .motion-document,
+  .motion-result,
+  .motion-flow,
+  .motion-shield,
+  .motion-scan,
+  .motion-glyph,
+  .motion-reveal,
+  .motion-feedback,
+  .status-dot.analyzing,
+  .status-dot.exporting,
+  .spinner {
+    animation: none !important;
+    transform: none !important;
+  }
+
+  .motion-feedback { display: none !important; opacity: 0 !important; }
+
+  button:hover:not(:disabled),
+  button:active:not(:disabled),
+  .file-chip:hover,
+  .finding-card:hover,
+  .drop-area.drop-active {
+    transform: none !important;
+  }
+}
