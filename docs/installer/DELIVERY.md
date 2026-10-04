@@ -1,3 +1,29 @@
+# Диагностическая поставка Windows · 0.1.3
+
+Проверенное приложение из commit `7c0a0da94884b04f905e806a52696b9bbb89f467`; [Windows CI #39](https://github.com/imanuglyone/neitra/actions/runs/37125799996) прошёл. В разделе Artifacts доступны `neitra-windows-x64-offline-unsigned` и `neitra-acceptance-samples`. Артефакты этого run хранятся до 10.10.2026; нужен доступ к приватному репозиторию.
+
+## Установка и проверка файла
+
+Закройте прежнее приложение, распакуйте ZIP и запустите `Нейтра_0.1.3_x64-setup.exe`. Пакет неподписанный и диагностический; опубликованного стабильного релиза нет.
+
+| Файл | SHA-256 |
+|---|---|
+| EXE, 225 046 618 байт | `be79ae41e404df6448b34609752aa51ba47cc36642fc83141b068dbcf97f2c0d` |
+| ZIP установщика | `7d64bd16d84ea2b9411811f99eb014ba701bd80e67196f9a2193c8f6e0073885` |
+| ZIP вымышленных примеров | `0f8a25893d89d9d130c07fe08046ede0736ee003524dad7c285497e613776da5` |
+
+Настроены Windows x64 / NSIS `currentUser`, PyInstaller `onedir` с полным `_internal`, офлайн-установщик WebView2 и версионный ICO для Desktop/Start Menu. CI проверил установку, пути значка/индекс, четыре запуска через ярлыки, имитацию старой иконки и `/UPDATE` того же пакета с сохранением параметров запуска, обработчик пяти форматов и удаление.
+
+## Ручная приёмка
+
+Визуальная проверка установленного GUI, реальное обновление прежней пользовательской установки, чистая офлайн-Windows, антивирус и целевой ПК ещё требуют [WINDOWS_SMOKE.md](../project/WINDOWS_SMOKE.md). Headless-снимки интерфейса и запуск EXE на CI не заменяют эти проверки.
+
+[Сборка из исходников](../development/BUILD.md) · [Текущий статус](../project/PROJECT_STATE.md) · [История версий](../../CHANGELOG.md)
+
+## Историческая схема поставки
+
+Ниже сохранены прежние записи; их статусы и номера сборок не относятся к 0.1.3.
+
 # Windows-поставка «Нейтры»
 
 Статус: диагностический пакет. Продукт пока обрабатывает только указанные в
@@ -64,3 +90,4 @@ Windows run #9 (commit ec2b52e) завершился с ошибкой пров�
 Run #10 (commit 4dae41a, GitHub Actions 36964113565) прошёл на Windows x64: 40 Python tests (1 skipped), frozen TXT/DOCX sidecar smoke, frontend, Rust compile/tests, NSIS build, установка и удаление. Установленный smoke запустил Start Menu и Desktop ярлыки и подтвердил точный путь к установленному `neitra.exe`; хеши sidecar и всех файлов `_internal` совпали с staged files; frozen sidecar smoke прошёл после установки; uninstall удалил registry entry, executables и shortcuts. Setup был 214.34 MiB. Диагностический artifact ID 11209322182, ZIP SHA-256 `5b5266f26cb2c4cccf79b2e8ba533b6d7f29208535401435ef4355c9cedfe4e`; он unsigned и не является выпуском.
 
 Runs #11 и #12 также прошли installed NSIS smoke. Run #13 (dfff0e1) установил пакет в уникальную temp-папку, запустил оба ярлыка и успешно выполнил uninstall, но завершился failure до sidecar/runtime hash checks: после Stop-Process CIM временно вернул пустой ExecutablePath для того же PID. В c8ec62c smoke ждёт исчезновения этого процесса bounded poll; run #14 проверяет правку. Артефакт #13 нельзя считать прошедшим package smoke. Run #14 (commit c8ec62c; GitHub Actions 36966082844) завершился success на Windows Server 2022 x64: 40 Python tests run, 1 skipped; frontend/Rust build and tests; NSIS build; unique-temp install; оба ярлыка запустили установленный exe; sidecar и _internal hashes совпали; frozen sidecar smoke и silent uninstall прошли. Установщик 214.33 MiB. Diagnostic artifact ID 11209777378, ZIP SHA-256 f76ae01abc6abb6362d22b3091fca9208667493cd35001fb5cdb2b96ab062a85 ([run и artifact](https://github.com/imanuglyone/neitra/actions/runs/36966082844)); он unsigned и не является выпуском. Это последний полный успешный CI smoke snapshot. Ошибка cleanup при неизвестном/неостановленном tracked процессе не fault-injected: review выявил, что текущий finally всё ещё пытается uninstall после ошибки остановки, этот fail-closed fix остаётся отдельной задачей. Полная ручная проверка чистой/offline Windows, обычного мастера и целевого i5-3330 остаётся впереди.
+
