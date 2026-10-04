@@ -5,6 +5,7 @@ from io import BytesIO
 import unittest
 from unittest.mock import patch
 import zipfile
+import xml.etree.ElementTree as ET
 
 from neitra_engine import xlsx
 from neitra_engine.core import EngineError
@@ -209,9 +210,13 @@ class XlsxAdapterTest(unittest.TestCase):
             self.assertNotIn("ivan@example.test", strings)
             self.assertIn("Оставить рядом", strings)
             sheet1 = archive.read("xl/worksheets/sheet1.xml").decode()
-            self.assertIn('r="C1" t="n"><v>42.500</v>', sheet1)
-            self.assertIn('r="D1" t="b"><v>1</v>', sheet1)
-            self.assertIn('r="E1" s="1" t="d"><v>2026-10-04</v>', sheet1)
+            root = ET.fromstring(sheet1)
+            for address, kind, value in [('C1', 'n', '42.500'), ('D1', 'b', '1'), ('E1', 'd', '2026-10-04')]:
+                cell = root.find(f'.//{{{MAIN}}}c[@r="{address}"]')
+                self.assertIsNotNone(cell)
+                self.assertEqual(cell.get('t'), kind)
+                self.assertEqual(cell.find(f'{{{MAIN}}}v').text, value)
+            self.assertEqual(root.find(f'.//{{{MAIN}}}c[@r="E1"]').get('s'), '1')
             self.assertIn('hidden="1"', sheet1)
             self.assertNotIn("hyperlinks", sheet1)
         self.assertIn("xlsx-clean-workbook.v1", report["declared_losses"])
@@ -225,7 +230,7 @@ class XlsxAdapterTest(unittest.TestCase):
         with zipfile.ZipFile(BytesIO(output)) as archive:
             shared = archive.read("xl/sharedStrings.xml").decode()
             self.assertIn("ivan@example.", shared)  # still used by G1
-            self.assertIn(">test</t>", shared)
+            self.assertIn('test', [node.text for node in ET.fromstring(shared).iter(f'{{{MAIN}}}t')])
             sheet = archive.read("xl/worksheets/sheet1.xml").decode()
             self.assertIn("[СКРЫТО]", sheet)
 
