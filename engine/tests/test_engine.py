@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import patch
 
 from neitra_engine.core import handle
+from neitra_engine.sidecar import MAX_REQUEST_FRAME
 
 
 class EngineTests(unittest.TestCase):
@@ -29,14 +30,20 @@ class EngineTests(unittest.TestCase):
         self.assertTrue(response["ok"], response)
         return response
 
-    def export(self, analysis: dict, actions: dict[str, str]) -> dict:
-        return handle({
+    def export(
+        self, analysis: dict, actions: dict[str, str], *,
+        replacement_mode: str | None = None,
+    ) -> dict:
+        request = {
             "v": 1, "op": "export", "path": str(self.source),
             "source_sha256": analysis["document"]["sha256"],
             "output_dir": str(self.output),
             "decisions": [{"id": finding["id"], "action": actions[finding["id"]]}
                           for finding in analysis["findings"] if finding["id"] in actions],
-        })
+        }
+        if replacement_mode is not None:
+            request["replacement_mode"] = replacement_mode
+        return handle(request)
 
     def test_analyze_export_and_verify_with_keep(self) -> None:
         original = "Почта ivan@example.ru; телефон +7 (999) 123-45-67. Второй адрес stay@sample.org.\n"
@@ -62,6 +69,61 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(exported["output"]["residual_findings"], 1)
         self.assertEqual(exported["output"]["sha256"], hashlib.sha256(output.read_bytes()).hexdigest())
         self.assertEqual(self.source.read_text(encoding="utf-8"), original)
+
+    def test_labels_v1_uses_exact_pairs_and_reserves_existing_tokens(self) -> None:
+        original = (
+            "Existing [ПОЧТА 1]; keep@example.test; hide@example.test; "
+            "hide@example.test; A@example.test; a@example.test; "
+            "+7 (999) 123-45-67; neighbor"
+        )
+        analysis = self.analyze(original)
+        choices = {
+            finding["id"]: ("keep" if finding["value"] == "keep@example.test" else "redact")
+            for finding in analysis["findings"]
+        }
+        exported = self.export(analysis, choices, replacement_mode="labels.v1")
+        self.assertTrue(exported["ok"], exported)
+        output = Path(exported["output"]["path"]).read_text(encoding="utf-8")
+        self.assertEqual(
+            output,
+            "Existing [ПОЧТА 1]; keep@example.test; [ПОЧТА 3]; [ПОЧТА 3]; "
+            "[ПОЧТА 4]; [ПОЧТА 5]; [ТЕЛЕФОН 1]; neighbor",
+        )
+        for value in ("hide@example.test", "A@example.test", "a@example.test", "+7 (999) 123-45-67"):
+            self.assertNotIn(value, output)
+        self.assertEqual(self.source.read_text(encoding="utf-8"), original)
+        self.assertEqual(analysis["document"]["sha256"], hashlib.sha256(original.encode()).hexdigest())
+
+    def test_replacement_mode_accepts_only_the_export_enum(self) -> None:
+        analysis = self.analyze("a@example.test")
+        finding = analysis["findings"][0]
+        request = {
+            "v": 1, "op": "export", "path": str(self.source),
+            "source_sha256": analysis["document"]["sha256"],
+            "output_dir": str(self.output),
+            "decisions": [{"id": finding["id"], "action": "redact"}],
+        }
+        for value in (None, "[CUSTOM]", "other", 1):
+            with self.subTest(value=value):
+                response = handle({**request, "replacement_mode": value})
+                self.assertEqual(response["error"]["code"], "INVALID_REQUEST")
+        self.assertEqual(list(self.output.iterdir()), [])
+        self.assertEqual(
+            handle({"v": 1, "op": "analyze", "path": str(self.source),
+                    "replacement_mode": "labels.v1"})["error"]["code"],
+            "INVALID_REQUEST",
+        )
+
+    def test_txt_independent_oracle_rejects_a_forged_shared_plan(self) -> None:
+        analysis = self.analyze("a@example.test")
+        finding = analysis["findings"][0]
+        with patch("neitra_engine.core.plan_replacement_labels",
+                   return_value={finding["id"]: "[ПОЧТА 99]"}):
+            response = self.export(
+                analysis, {finding["id"]: "redact"}, replacement_mode="labels.v1",
+            )
+        self.assertEqual(response["error"]["code"], "VERIFY_FAILED")
+        self.assertEqual(list(self.output.iterdir()), [])
 
     def test_bom_offsets_and_preservation(self) -> None:
         analysis = self.analyze("a@b.ru", bom=True)
@@ -188,7 +250,7 @@ class EngineTests(unittest.TestCase):
         self.assertTrue(json.loads(proc.stdout[4:])["ok"])
         self.assertFalse(proc.stderr)
         too_large = subprocess.run([sys.executable, "-m", "neitra_engine.sidecar"],
-                                   input=struct.pack(">I", 8 * 1024 * 1024 + 1),
+                                   input=struct.pack(">I", MAX_REQUEST_FRAME + 1),
                                    stdout=subprocess.PIPE, check=True)
         self.assertEqual(json.loads(too_large.stdout[4:])["error"]["code"], "FRAME_TOO_LARGE")
         self.assertEqual(handle({"v": 2, "op": "analyze", "path": str(self.source)})

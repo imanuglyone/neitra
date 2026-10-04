@@ -1,0 +1,31 @@
+name: Предложение развития
+description: Описать полезный сценарий и ожидаемый результат
+title: "[Идея] "
+body:
+  - type: markdown
+    attributes:
+      value: "Сначала проверьте docs/project/ROADMAP.md. Не включайте рабочие документы или персональные данные."
+  - type: textarea
+    id: scenario
+    attributes:
+      label: Какую задачу нужно решить?
+      description: Опишите сценарий пользователя и нынешнее затруднение.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Предлагаемое поведение
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Как понять, что возможность готова?
+      description: Пример результата на вымышленных данных или условия приёмки.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Возможные альтернативы

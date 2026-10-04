@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 300" fill="none">
+  <defs>
+    <radialGradient id="glow" cx="0" cy="0" r="1" gradientTransform="matrix(0 139 -142 0 160 145)" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#B7A2FF" stop-opacity=".38"/>
+      <stop offset=".62" stop-color="#B7A2FF" stop-opacity=".14"/>
+      <stop offset="1" stop-color="#B7A2FF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="crown" x1="95" x2="227" y1="41" y2="126" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#F5F1FF"/>
+      <stop offset=".52" stop-color="#C4B4FF"/>
+      <stop offset="1" stop-color="#8D71E8"/>
+    </linearGradient>
+    <linearGradient id="leftFace" x1="86" x2="165" y1="94" y2="247" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#BBA8FF"/>
+      <stop offset=".55" stop-color="#8967E7"/>
+      <stop offset="1" stop-color="#5E42BF"/>
+    </linearGradient>
+    <linearGradient id="rightFace" x1="163" x2="244" y1="107" y2="236" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#E8E0FF"/>
+      <stop offset=".5" stop-color="#A28AEE"/>
+      <stop offset="1" stop-color="#6248C8"/>
+    </linearGradient>
+    <linearGradient id="deepFace" x1="116" x2="196" y1="143" y2="276" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#8D70E4"/>
+      <stop offset="1" stop-color="#48318F"/>
+    </linearGradient>
+    <linearGradient id="shine" x1="92" x2="180" y1="74" y2="186" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFF" stop-opacity=".9"/>
+      <stop offset="1" stop-color="#E7DEFF" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <circle cx="160" cy="150" r="138" fill="url(#glow)"/>
+  <ellipse cx="161" cy="156" rx="116" ry="126" stroke="#B6A3F8" stroke-opacity=".24" stroke-width="1.5" stroke-dasharray="3 9"/>
+  <path d="m159 21 84 73-45 139-39 48-55-54-27-128 82-78Z" fill="#E7DFFF" fill-opacity=".32" stroke="#9A82E8" stroke-opacity=".62" stroke-width="2"/>
+  <path d="m159 21 84 73-84 35-82-30 82-78Z" fill="url(#crown)"/>
+  <path d="m159 21 0 108-82-30 82-78Z" fill="#F5F1FF" fill-opacity=".7"/>
+  <path d="m159 21 84 73-84 35V21Z" fill="#C9B9FF" fill-opacity=".64"/>
+  <path d="m77 99 82 30v152l-55-54-27-128Z" fill="url(#leftFace)"/>
+  <path d="m159 129 84-35-45 139-39 48V129Z" fill="url(#rightFace)"/>
+  <path d="m159 129 39 104-39 48V129Z" fill="url(#deepFace)" fill-opacity=".78"/>
+  <path d="m77 99 50 19 32 11-46 98-36-128Z" fill="url(#shine)" fill-opacity=".48"/>
+  <path d="m159 21 0 108m0 0 84-35m-84 35-82-30m82 30v152m0-152 39 104" stroke="#FFF" stroke-opacity=".62" stroke-width="1.6"/>
+  <path d="m196 54 3 7 7 3-7 3-3 7-3-7-7-3 7-3 3-7Z" fill="#FFF" fill-opacity=".95"/>
+  <circle cx="92" cy="75" r="3" fill="#FFF" fill-opacity=".88"/>
+  <circle cx="226" cy="139" r="2.5" fill="#FFF" fill-opacity=".8"/>
+</svg>

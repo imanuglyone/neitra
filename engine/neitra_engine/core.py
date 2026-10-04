@@ -12,6 +12,13 @@ import tempfile
 import uuid
 from typing import Any
 
+from .replacement_labels import (
+    LABELS_MODE,
+    MASK_MODE,
+    plan_replacement_labels,
+    valid_replacement_mode,
+)
+
 PROFILE = "txt.utf8.v1"
 MAX_SOURCE_BYTES = 10 * 1024 * 1024
 MAX_FINDINGS = 10_000
@@ -168,19 +175,75 @@ def _validate_decisions(value: Any, findings: list[dict[str, Any]]) -> dict[str,
     return choices
 
 
-def _new_text(text: str, findings: list[dict[str, Any]], choices: dict[str, str]) -> str:
+def _new_text(
+    text: str, findings: list[dict[str, Any]], choices: dict[str, str],
+    replacement_texts: dict[str, str] | None = None,
+) -> str:
     pieces: list[str] = []
     offset = 0
-    for finding in findings:
+    for finding in sorted(findings, key=lambda item: item['start']):
         start, end = finding["start"], finding["end"]
         pieces.append(text[offset:start])
-        pieces.append(REDACTION if choices[finding["id"]] == "redact" else text[start:end])
+        if choices[finding["id"]] == "redact":
+            pieces.append(REDACTION if replacement_texts is None
+                          else replacement_texts[finding["id"]])
+        else:
+            pieces.append(text[start:end])
         offset = end
     pieces.append(text[offset:])
     return "".join(pieces)
 
 
-def _verified_new_file(directory: Path, raw: bytes, selected_values: set[str]) -> tuple[Path, str, int]:
+def _independent_expected_text(
+    text: str, findings: list[dict[str, Any]], choices: dict[str, str],
+    replacement_mode: str,
+) -> str:
+    """Rebuild the reviewed output separately from the replacement writer."""
+    expected_labels: dict[str, str] = {}
+    if replacement_mode == LABELS_MODE:
+        category_names = {
+            "email": "ПОЧТА", "phone": "ТЕЛЕФОН", "inn": "ИНН",
+            "snils": "СНИЛС", "person": "ФИО", "address": "АДРЕС",
+            "passport": "ПАСПОРТ", "birthdate": "ДАТА РОЖДЕНИЯ",
+            "account": "СЧЁТ", "organization": "ОРГАНИЗАЦИЯ",
+            "ogrn": "ОГРН", "kpp": "КПП", "document": "ДОКУМЕНТ",
+            "vehicle": "ТРАНСПОРТ",
+        }
+        pair_labels: dict[tuple[str, str], str] = {}
+        counts: dict[str, int] = {}
+        for finding in findings:
+            category, value = finding["category"], finding["value"]
+            pair = (category, value)
+            token = pair_labels.get(pair)
+            if token is None:
+                number = counts.get(category, 0) + 1
+                while f"[{category_names[category]} {number}]" in text:
+                    number += 1
+                token = f"[{category_names[category]} {number}]"
+                pair_labels[pair] = token
+                counts[category] = number
+            expected_labels[finding["id"]] = token
+
+    characters = list(text)
+    previous_start = len(text)
+    for finding in sorted(findings, key=lambda item: item['start'], reverse=True):
+        start, end = finding["start"], finding["end"]
+        if (type(start) is not int or type(end) is not int or
+                not (0 <= start < end <= previous_start) or
+                text[start:end] != finding["value"]):
+            _fail("VERIFY_FAILED", "Проверка диапазонов результата не пройдена.")
+        previous_start = start
+        if choices[finding["id"]] == "redact":
+            token = REDACTION if replacement_mode == MASK_MODE else expected_labels[finding["id"]]
+            characters[start:end] = list(token)
+        elif choices[finding["id"]] != "keep":
+            _fail("VERIFY_FAILED", "Проверка решений результата не пройдена.")
+    return "".join(characters)
+
+
+def _verified_new_file(
+    directory: Path, raw: bytes, selected_values: set[str], expected_text: str,
+) -> tuple[Path, str, int]:
     fd = -1
     tmp_path: Path | None = None
     final: Path | None = None
@@ -197,6 +260,8 @@ def _verified_new_file(directory: Path, raw: bytes, selected_values: set[str]) -
         if staged != raw:
             _fail("VERIFY_FAILED", "Проверка записанного результата не пройдена.")
         decoded = staged.decode("utf-8", errors="strict")
+        if decoded != expected_text:
+            _fail("VERIFY_FAILED", "Проверка результата не пройдена.")
         if any(value in decoded for value in selected_values):
             _fail("RESIDUAL_SELECTED_VALUE", "Выбранное для скрытия значение осталось в результате.")
         digest = hashlib.sha256(staged).hexdigest()
@@ -240,7 +305,13 @@ def _verified_new_file(directory: Path, raw: bytes, selected_values: set[str]) -
 
 
 def _export(request: dict[str, Any]) -> dict[str, Any]:
-    _expect_object(request, {"v", "op", "path", "source_sha256", "output_dir", "decisions"})
+    from .manual import export_fields, manual_findings
+    fields = {"v", "op", "path", "source_sha256", "output_dir", "decisions"}
+    if not export_fields(request, fields):
+        _fail("INVALID_REQUEST", "Неверный состав полей запроса.")
+    replacement_mode = request.get("replacement_mode", MASK_MODE)
+    if not valid_replacement_mode(replacement_mode):
+        _fail("INVALID_REQUEST", "Неверный способ замены.")
     if not isinstance(request["source_sha256"], str) or not HEX_SHA256.fullmatch(request["source_sha256"]):
         _fail("INVALID_REQUEST", "Неверный контрольный хеш исходного файла.")
     source = _absolute_path(request["path"])
@@ -251,12 +322,22 @@ def _export(request: dict[str, Any]) -> dict[str, Any]:
     if sha256 != request["source_sha256"]:
         _fail("SOURCE_CHANGED", "Исходный файл изменился после анализа.")
     findings = _findings(text, sha256)
+    automatic = [dict(f, surface_id='txt:body', local_start=f['start'], local_end=f['end']) for f in findings]
+    findings += manual_findings(request.get('manual_redactions', []),
+        [{'id': 'txt:body', 'text': text, 'location': 'Текст документа'}], automatic)
     choices = _validate_decisions(request["decisions"], findings)
     if not target_dir.is_dir():
         _fail("INVALID_OUTPUT_DIR", "Папка результата недоступна.")
-    replacement = _new_text(text, findings, choices).encode("utf-8")
-    selected_values = {f["value"] for f in findings if choices[f["id"]] == "redact"}
-    target, digest, residual_count = _verified_new_file(target_dir, replacement, selected_values)
+    replacement_texts = (plan_replacement_labels(findings, [text])
+                         if replacement_mode == LABELS_MODE else None)
+    replacement_text = _new_text(text, findings, choices, replacement_texts)
+    expected_text = _independent_expected_text(text, findings, choices, replacement_mode)
+    replacement = replacement_text.encode("utf-8")
+    selected_values = {f["value"] for f in findings if choices[f["id"]] == "redact"
+                       and f.get('reason') != 'manual.selection.v1'}
+    target, digest, residual_count = _verified_new_file(
+        target_dir, replacement, selected_values, expected_text,
+    )
     output = {
         "path": str(target.absolute()), "sha256": digest,
         "profile": PROFILE, "check": "passed",
@@ -270,7 +351,10 @@ def _export(request: dict[str, Any]) -> dict[str, Any]:
 def handle(request: Any) -> dict[str, Any]:
     """Handle a single untrusted JSON value without leaking paths/content in errors."""
     try:
-        if not isinstance(request, dict) or set(request) - {"v", "op", "path", "source_sha256", "output_dir", "decisions"}:
+        if not isinstance(request, dict) or set(request) - {
+            "v", "op", "path", "source_sha256", "output_dir", "decisions",
+              "replacement_mode", "manual_redactions",
+        }:
             _fail("INVALID_REQUEST", "Неверный запрос.")
         if type(request.get("v")) is not int or request["v"] != 1:
             _fail("UNSUPPORTED_VERSION", "Неподдерживаемая версия протокола.")

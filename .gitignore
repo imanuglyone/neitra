@@ -9,3 +9,8 @@ target/
 *.spec
 *.log
 *.tmp
+*.tsbuildinfo
+.test-tmp/
+.local/
+private-evaluation/
+engine/runtime/

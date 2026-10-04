@@ -1,0 +1,2 @@
+# Keep pinned third-party notice bytes identical on Windows checkouts.
+docs/licenses/ocr/* -text

@@ -1,41 +1,26 @@
-# Tauri host — вертикальный срез v0.1
+# Настольный хост Нейтры
 
-Команды `invoke` для UI:
+Tauri 2 / Rust связывает интерфейс с локальным Python sidecar. Диагностическая версия 0.1.4: Windows x64, NSIS `currentUser`, офлайн-установщик WebView2 и собственный знак N.
 
-| Команда | Аргументы | Результат |
-|---|---|---|
-| `select_files` | нет | `string[]` с каноническими путями выбранных TXT; `[]` при отмене |
-| `select_output_dir` | нет | `string \| null`; `null` при отмене |
-| `read_preview` | `{path: string}` | `{text: string}`; только ранее выбранный TXT UTF-8, максимум 1 МиБ |
-| `engine_request` | `{request: object}` | ответ ядра `{v:1,ok,...}` или типизированная ошибка той же формы |
+[Обзор](../README.md) · [Руководство сборки](../docs/development/BUILD.md)
 
-Выбор файлов и папки происходит в нативном диалоге из Rust. Пути, переданные
-напрямую со страницы без выбора, не проходят авторизацию. Все запросы к
-Python отправляются кадром `uint32 big-endian + JSON`, ответ читается как сырые
-байты (до 8 МиБ), вывод в stderr никогда не логируется. Каждое задание ждёт
-очереди из одного обработчика; предельное время — 60 секунд. В приложение
-не добавлены сетевой сервер, права на JavaScript shell или JavaScript fs.
+## Ответственность хоста
 
-`devUrl` в `tauri.conf.json` используется только для Vite при разработке;
-установленная версия загружает собранные файлы `../ui/dist`.
+- Нативный выбор файлов и папки вывода, разрешение выбранных путей.
+- Типизированный обмен с обработчиком и проверка ответов по контракту.
+- Привязка экспорта к анализу того же сеанса и источника.
+- Нативное подтверждение потери оформления при DOCX → TXT.
 
-## Сборка Windows x64
+UI использует `select_files`, `select_output_dir`, `read_preview` и `engine_request`. Схемы: [TXT](../CONTRACT.md), [DOCX v2](../docs/architecture/FORMAT_CONTRACT_V2.md), [XML/CSV/JSON v3](../docs/architecture/STRUCTURED_CONTRACT.md). Пути передаются в JSON как данные; sidecar не является сетевым сервером приложения.
 
-Сначала собираются UI и Python sidecar `onedir`, затем на Windows запускают
-`python src-tauri/stage_sidecar.py engine/dist/neitra-engine` из каталога
-`neitra`. Для `externalBin` Tauri использует
-`binaries/neitra-engine-x86_64-pc-windows-msvc.exe`; ресурсы из `_internal`
-попадают в `$RESOURCE/_internal`, а на Windows `$RESOURCE` — каталог основного
-exe. Скрипт проверяет две части поставки и копирует их в `src-tauri/binaries`.
-После сборки проверяют NSIS-пакет на машине без установленного Python.
+## Упаковка
 
-Обычный мастер установки — штатный NSIS от Tauri, режим `currentUser`.
-Фактическую возможность установки без администратора, WebView2, подпись,
-антивирус и среду исполнения проверяют на целевых ПК. Сквозная Windows-сборка
-в данном Linux workspace не проводилась: здесь отсутствуют `cargo` и `rustc`.
+`stage_sidecar.py` переносит **весь** комплект PyInstaller `onedir`: EXE с платформенным именем в `binaries/` и библиотеки `_internal`. Ресурсы размещают `_internal` рядом с установленным EXE. Один EXE обработчика без библиотек не является поставкой.
 
-Документация: [Tauri sidecar](https://v2.tauri.app/develop/sidecar/),
-[диалоги](https://v2.tauri.app/plugin/dialog/),
-[NSIS](https://v2.tauri.app/distribute/windows-installer/),
-[resources](https://v2.tauri.app/develop/resources/),
-[сырые события shell](https://docs.rs/tauri-plugin-shell/latest/tauri_plugin_shell/process/enum.CommandEvent.html).
+`windows/icon-shortcuts.nsh` назначает собственным ярлыкам версионный ICO и обновляет оболочку с сохранением параметров запуска. В предыдущей версии 0.1.3 [Windows CI #39](https://github.com/imanuglyone/neitra/actions/runs/37125799996) прошёл на `7c0a0da`: 45 Rust-тестов, установка, оба ярлыка, обновление значков, запуск обработчика и удаление.
+
+Установленный GUI визуально, чистая офлайн-машина, антивирус и целевой ПК требуют [ручной приёмки](../docs/project/WINDOWS_SMOKE.md). Пакет неподписанный и диагностический.
+
+## Режим замены 0.1.4
+
+При экспорте v1/v2/v3 разрешён только необязательный enum `replacement_mode`: `mask` или `labels.v1`; analyze и ответы сохраняют прежние схемы. Опциональное поле переносится в разрешённый host snapshot; оно не заменяет проверку выбранных путей, анализа сеанса, согласия DOCX или фактического результата. [Контракт](../docs/architecture/REPLACEMENT_LABELS.md) · [Текущее подтверждение CI](../docs/project/PROJECT_STATE.md).
