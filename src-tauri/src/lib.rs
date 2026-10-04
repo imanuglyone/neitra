@@ -16,6 +16,7 @@ use tauri_plugin_dialog::{DialogExt, FilePath, MessageDialogButtons, MessageDial
 use tauri_plugin_shell::{process::CommandEvent, ShellExt};
 use tokio::{sync::Mutex as AsyncMutex, time::Instant};
 
+mod binary_bridge;
 mod structured_bridge;
 use structured_bridge::{
     decision_counts, decisions_match as structured_decisions_match, loss_for_profile,
@@ -73,6 +74,8 @@ struct BridgeState {
     analyzed_docx: Mutex<HashMap<PathBuf, AnalyzedDocx>>,
     analyzed_structured: Mutex<HashMap<PathBuf, AnalyzedStructured>>,
     docx_loss_consents: Mutex<HashMap<PathBuf, DocxLossConsent>>,
+    analyzed_binary: Mutex<HashMap<PathBuf, binary_bridge::AnalyzedBinary>>,
+    binary_loss_consents: Mutex<HashMap<PathBuf, binary_bridge::BinaryLossConsent>>,
     engine_queue: AsyncMutex<()>,
 }
 
@@ -95,11 +98,11 @@ fn canonical_file(path: &Path) -> Result<PathBuf, &'static str> {
     if !real.is_file() {
         return Err("Выберите обычный файл.");
     }
-    if !["txt", "docx", "xml", "csv", "json"]
+    if !["txt", "docx", "xml", "csv", "json", "pdf", "xlsx", "png", "jpg", "jpeg"]
         .iter()
         .any(|extension| has_extension(&real, extension))
     {
-        return Err("Поддерживаются TXT UTF-8, DOCX, XML, CSV и JSON.");
+        return Err("Поддерживаются TXT, DOCX, XML, CSV, JSON, PDF, XLSX, PNG и JPEG.");
     }
     Ok(real)
 }
@@ -232,7 +235,7 @@ async fn select_files(
     let (sender, receiver) = tokio::sync::oneshot::channel();
     app.dialog()
         .file()
-        .add_filter("TXT UTF-8, DOCX, XML, CSV и JSON", &["txt", "docx", "xml", "csv", "json"])
+        .add_filter("Документы и изображения", &["txt", "docx", "xml", "csv", "json", "pdf", "xlsx", "png", "jpg", "jpeg"])
         .pick_files(move |paths| {
             let _ = sender.send(paths);
         });
@@ -299,6 +302,8 @@ async fn select_output_dir(
         .lock()
         .map_err(|_| "Согласие на потерю оформления недоступно.".to_owned())?
         .clear();
+    state.binary_loss_consents.lock()
+        .map_err(|_| "Согласие недоступно.".to_owned())?.clear();
     *selected = Some(real);
     Ok(Some(display))
 }
@@ -641,7 +646,7 @@ fn authorize_structured_export(
     if source_sha256 != Some(analysis.source_sha256.as_str())
         || manifest_digest != Some(analysis.manifest_digest.as_str())
         || profile != Some(analysis.profile.as_str())
-        || !structured_decisions_match(&analysis, request.get("decisions"))
+        || !structured_with_manual(&analysis, request.as_object().unwrap())
     {
         return Err(error("ANALYSIS_REQUIRED", "Анализ изменился. Проверьте файл заново."));
     }
@@ -658,7 +663,7 @@ fn authorize_structured_export(
         || output.get("manifest_digest").and_then(Value::as_str) != Some(analysis.manifest_digest.as_str())
         || output.get("redacted").and_then(Value::as_u64) != Some(expected_redacted)
         || output.get("kept").and_then(Value::as_u64) != Some(expected_kept)
-        || output.get("residual_findings").and_then(Value::as_u64) != Some(expected_kept)
+        || output.get("residual_findings").and_then(Value::as_u64) != Some(automatic_kept(&analysis.finding_ids, request))
         || expected_kept > MAX_STRUCTURED_FINDINGS as u64
         || !string_array_equals(output.get("declared_losses"), &[expected_loss])
     {
@@ -759,7 +764,7 @@ fn authorize_export(response: &Value, request: &Value, state: &BridgeState) -> R
         if request.get("manifest_digest").and_then(Value::as_str) != Some(analysis.manifest_digest.as_str()) {
             return Err(error("MANIFEST_CHANGED", "Отпечаток манифеста не совпадает с анализом."));
         }
-        if !decision_ids_match(&analysis, request.get("decisions")) {
+        if !decisions_with_manual(&analysis.finding_ids, request.as_object().unwrap()) {
             return Err(error("INVALID_DECISIONS", "Решения не совпадают с находками анализа."));
         }
         let (expected_redacted, expected_kept) = request
@@ -784,7 +789,7 @@ fn authorize_export(response: &Value, request: &Value, state: &BridgeState) -> R
             || check.get("output_profile") != request.get("output_profile")
             || !check.get("verifier").and_then(Value::as_str).is_some_and(|value| !value.is_empty())
             || !check.get("part_checks").and_then(Value::as_array).is_some_and(|value| !value.is_empty())
-            || check.get("residual_findings").and_then(Value::as_u64) != Some(expected_kept)
+            || check.get("residual_findings").and_then(Value::as_u64) != Some(automatic_kept(&analysis.finding_ids, request))
             || !check.get("declared_losses").and_then(Value::as_array).is_some_and(|losses| {
                 losses.len() == 1 && losses[0].as_str() == Some(DOCX_LOSS_POLICY)
             })
@@ -860,8 +865,67 @@ fn exact_keys(object: &Map<String, Value>, keys: &[&str]) -> bool {
             .all(|key| required.contains(&key.as_str()) || optional.contains(&key.as_str()))
 }
 
+// Ranges are source-bound again by Python; the host accepts only IDs derived
+// from this exact bounded schema, never arbitrary renderer replacements.
+fn manual_ids(object: &Map<String, Value>) -> Option<HashSet<String>> {
+    let mut ids = HashSet::new();
+    let Some(value) = object.get("manual_redactions") else { return Some(ids) };
+    let ranges = value.as_array()?;
+    if ranges.len() > 1000 { return None; }
+    let mut occupied: HashMap<&str, Vec<(u64, u64)>> = HashMap::new();
+    for value in ranges {
+        let range = value.as_object()?;
+        if !exact_keys(range, &["surface_id", "start", "end"]) { return None; }
+        let sid = range.get("surface_id")?.as_str()?;
+        let start = range.get("start")?.as_u64()?;
+        let end = range.get("end")?.as_u64()?;
+        if sid.is_empty() || sid.len() > 128 || sid.contains('\0')
+            || start >= end || end > 10 * 1024 * 1024 { return None; }
+        let previous = occupied.entry(sid).or_default();
+        if previous.iter().any(|&(a,b)| start < b && a < end) { return None; }
+        previous.push((start,end));
+        if !ids.insert(format!("manual:{sid}:{start}:{end}")) { return None; }
+    }
+    Some(ids)
+}
+
+fn decisions_with_manual(automatic: &HashSet<String>, object: &Map<String, Value>) -> bool {
+    let Some(mut expected) = manual_ids(object) else { return false };
+    if !expected.is_disjoint(automatic) { return false; }
+    expected.extend(automatic.iter().cloned());
+    let Some(decisions) = object.get("decisions").and_then(Value::as_array) else { return false };
+    if decisions.len() != expected.len() || !structured_decision_shapes_match(object.get("decisions")) { return false; }
+    decisions.iter().all(|d| d.get("id").and_then(Value::as_str).is_some_and(|id| expected.remove(id))) && expected.is_empty()
+}
+
+fn structured_with_manual(analysis: &AnalyzedStructured, object: &Map<String, Value>) -> bool {
+    if !decisions_with_manual(&analysis.finding_ids, object) { return false; }
+    let automatic = Value::Array(object["decisions"].as_array().unwrap().iter()
+        .filter(|d| d.get("id").and_then(Value::as_str).is_some_and(|id| analysis.finding_ids.contains(id)))
+        .cloned().collect());
+    structured_decisions_match(analysis, Some(&automatic))
+}
+
+fn automatic_kept(automatic: &HashSet<String>, request: &Value) -> u64 {
+    request.get("decisions").and_then(Value::as_array).map_or(0, |items| items.iter().filter(|d|
+        d.get("action").and_then(Value::as_str) == Some("keep")
+        && d.get("id").and_then(Value::as_str).is_some_and(|id| automatic.contains(id))).count() as u64)
+}
+
+#[tauri::command]
+async fn confirm_binary_loss(app: AppHandle, state: State<'_, BridgeState>, source_path: String,
+    source_sha256: String, manifest_digest: String, profile: String) -> Result<bool, String> {
+    binary_bridge::confirm_loss(&app, &state, &source_path, &source_sha256, &manifest_digest, &profile).await
+}
+
+#[tauri::command]
+fn read_verified_binary_output(path: String, state: State<'_, BridgeState>) -> Result<binary_bridge::BinaryPreview, String> {
+    binary_bridge::read_verified(&path, &state)
+}
+
 fn exact_export_keys(object: &Map<String, Value>, required: &[&str]) -> bool {
-    exact_keys_with_optional(object, required, &["replacement_mode"])
+    exact_keys_with_optional(object, required, &["replacement_mode", "manual_redactions"])
+        && manual_ids(object).is_some()
         && object.get("replacement_mode").map_or(true, |mode| {
             matches!(mode.as_str(), Some("mask" | "labels.v1"))
         })
@@ -1611,7 +1675,7 @@ fn validate_v2_request(object: &mut Map<String, Value>, state: &BridgeState) -> 
         if object.get("manifest_digest").and_then(Value::as_str) != Some(analysis.manifest_digest.as_str()) {
             return Err(error("MANIFEST_CHANGED", "Сначала повторно проверьте состав файла."));
         }
-        if !decision_ids_match(&analysis, object.get("decisions")) {
+        if !decisions_with_manual(&analysis.finding_ids, object) {
             return Err(error("INVALID_DECISIONS", "Требуются решения по всем находкам этого анализа."));
         }
         if !DOCX_EXPORT_ENABLED {
@@ -1692,7 +1756,7 @@ fn validate_v3_request(object: &mut Map<String, Value>, state: &BridgeState) -> 
         if analysis.profile != profile {
             return Err(error("UNSUPPORTED_PROFILE", "Профиль не совпадает с анализом."));
         }
-        if !structured_decisions_match(&analysis, object.get("decisions")) {
+        if !structured_with_manual(&analysis, object) {
             return Err(error("INVALID_DECISIONS", "Требуются решения по всем находкам анализа."));
         }
     }
@@ -1703,6 +1767,9 @@ fn validate_request(request: &mut Value, state: &BridgeState) -> Result<(), Valu
     let Some(object) = request.as_object_mut() else {
         return Err(safe_error("BAD_REQUEST", "Некорректный запрос."));
     };
+    if object.get("v") == Some(&json!(4)) {
+        return binary_bridge::validate_request(object, state);
+    }
     if object.get("v") == Some(&json!(2)) {
         return validate_v2_request(object, state);
     }
@@ -1805,7 +1872,7 @@ async fn send_to_sidecar(app: &AppHandle, request: &Value) -> Result<Value, Valu
     }
     let mut output = Vec::new();
     let mut exit_code = None;
-    let deadline = Instant::now() + ENGINE_TIMEOUT;
+    let deadline = Instant::now() + if version == 4 { Duration::from_secs(180) } else { ENGINE_TIMEOUT };
     loop {
         let event = match tokio::time::timeout_at(deadline, events.recv()).await {
             Ok(event) => event,
@@ -1943,6 +2010,9 @@ async fn engine_request(
     // request queued ahead of this export may have replaced its registry entry.
     if let Err(error) = validate_request(&mut request, &state) {
         return Ok(error);
+    }
+    if request.get("v") == Some(&json!(4)) {
+        return Ok(binary_bridge::process(&app, &state, &request).await);
     }
     let v2_analyze = request.get("v") == Some(&json!(2))
         && request.get("op").and_then(Value::as_str) == Some("analyze");
@@ -2107,6 +2177,8 @@ pub fn run() {
             select_files,
             select_output_dir,
             confirm_docx_loss,
+            confirm_binary_loss,
+            read_verified_binary_output,
             read_preview,
             read_verified_output,
             engine_request

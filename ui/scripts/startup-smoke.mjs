@@ -16,8 +16,10 @@ try {
     hideUnreviewedFindings, structuredView,
   } = await server.ssrLoadModule('/src/App.tsx')
   const { buildReplacementLabels } = await server.ssrLoadModule('/src/replacementLabels.ts')
+  const { makeManualFinding, manualFindingId, surfaceForOffsets, validateManualRange } = await server.ssrLoadModule('/src/manualSelection.ts')
   const html = renderToString(createElement(App))
   const styles = await readFile(new URL('../src/styles.css', import.meta.url), 'utf8')
+  const appSource = await readFile(new URL('../src/App.tsx', import.meta.url), 'utf8')
   assert.match(html, /Обезличивание файлов/)
   assert.match(html, /ЛОКАЛЬНОЕ РАБОЧЕЕ ПРОСТРАНСТВО/)
   assert.match(html, /class="app-shell app-shell-empty"/)
@@ -29,7 +31,9 @@ try {
   assert.match(html, /Выбрать файлы/)
   assert.match(html, /src="\/neitra-mark\.svg"/)
   assert.match(html, /src="\/neitra-prism\.svg" alt="" aria-hidden="true"/)
-  assert.match(html, /Интерфейс 0\.1\.4/)
+  assert.match(html, /Интерфейс 0\.2\.0/)
+  assert.match(html, /PNG · JPEG/)
+  assert.match(appSource, /Скрыть выделенное/)
   assert.match(html, /aria-label="Включить тёмную тему"/)
   assert.match(styles, /:root\[data-theme="dark"\] \.drop-area/)
   assert.match(styles, /--button-start:#9167ed/)
@@ -56,6 +60,12 @@ try {
   assert.throws(() => structuredView({ ...result, preview: 'wrong' }))
   assert.throws(() => structuredView({ ...result, findings: [{ ...result.findings[0], start: 3 }] }))
   assert.throws(() => structuredView({ ...result, surfaces: [result.surfaces[0], result.surfaces[0]] }))
+  const resultV4 = {
+    ...result, v: 4,
+    document: { ...result.document, coverage: 'complete', export_allowed: true, block_codes: [] },
+    declared_losses: ['pdf-raster-pages.v1'], warnings: ['OCR может ошибаться.'],
+  }
+  assert.equal(structuredView(resultV4).findings[0].location, '/1')
 
   const finding = {
     id: 'f-highlight', category: 'inn', start: 4, end: 14,
@@ -68,6 +78,11 @@ try {
   }))
   assert.match(textHtml, /class="text-mark mark-active mark-pending"/)
   assert.match(textHtml, /id="active-document-hit"[^>]*aria-current="true"/)
+  const keyboardTextHtml = renderToString(createElement(DocumentText, {
+    text: 'keyboard selection', findings: [], decisions: {}, view: 'before', selectionEnabled: true,
+  }))
+  assert.match(keyboardTextHtml, /tabindex="0"/)
+  assert.match(keyboardTextHtml, /Shift\+ArrowLeft/)
   const cardHtml = renderToString(createElement(FindingCard, {
     finding, onDecision: () => {}, onShow: () => {}, active: true, previewAvailable: true,
   }))
@@ -125,6 +140,33 @@ try {
   assert.deepEqual(originalExactChoices, { similar: 'keep' })
   assert.deepEqual(decideForExactValue(exactRepeats, originalExactChoices, 'missing', 'keep'), originalExactChoices)
 
+  const surface = { id: 'surface:0', location: '/0', text: '😀 alice alice', base: 0 }
+  const firstManualRange = { surface_id: surface.id, start: 2, end: 7 }
+  const secondManualRange = { surface_id: surface.id, start: 8, end: 13 }
+  const firstManual = makeManualFinding({ range: firstManualRange, globalStart: 2, globalEnd: 7, surface })
+  const secondManual = makeManualFinding({ range: secondManualRange, globalStart: 8, globalEnd: 13, surface })
+  assert.equal(firstManual.id, 'manual:surface:0:2:7')
+  assert.equal(firstManual.value, 'alice')
+  assert.equal(firstManual.category, 'document')
+  assert.equal(firstManual.start, 2)
+  assert.equal(manualFindingId(secondManualRange), secondManual.id)
+  assert.equal(validateManualRange(firstManualRange, [surface], [], []), null)
+  assert.match(validateManualRange({ surface_id: surface.id, start: 1, end: 2 }, [surface], [], []) ?? '', /только пробелы/)
+  assert.match(validateManualRange({ surface_id: surface.id, start: 2, end: 5 }, [surface], [candidate('auto-overlap', 'alice', 'inn')], []) ?? '', /пересекает/)
+  assert.match(validateManualRange(firstManualRange, [surface], [], Array.from({ length: 1000 }, () => ({ surface_id: surface.id, start: 8, end: 9 }))) ?? '', /не более 1000/)
+  assert.equal(surfaceForOffsets(0, 2, [surface])?.id, surface.id)
+  assert.equal(surfaceForOffsets(1, 4, [
+    { id: 'left', location: '/0', text: 'ab', base: 0 },
+    { id: 'right', location: '/1', text: 'cd', base: 3 },
+  ]), null)
+  const manualChoice = decideForExactValue([firstManual, secondManual, candidate('auto-alice', 'alice')], {}, firstManual.id, 'keep')
+  assert.deepEqual(manualChoice, { [firstManual.id]: 'keep' })
+  const separateManualBatch = hideUnreviewedFindings(
+    [firstManual, secondManual], { [firstManual.id]: 'keep' },
+  )
+  assert.deepEqual(separateManualBatch.decisions, { [firstManual.id]: 'keep', [secondManual.id]: 'redact' })
+  assert.equal(separateManualBatch.inheritedKeepCount, 0)
+
   const labelsInAnalysisOrder = [
     candidate('email-kept-first', 'alice@example.invalid', 'email'),
     candidate('email-exact-repeat', 'alice@example.invalid', 'email'),
@@ -159,6 +201,11 @@ try {
     view: 'after', replacementMode: 'mask', replacementLabels: labelPlan,
   }))
   assert.match(maskPreviewHtml, /😀 <mark[^>]*>\[СКРЫТО\]<\/mark>/)
+  const manualMarkHtml = renderToString(createElement(DocumentText, {
+    text: '😀 alice@example.invalid', findings: [{ ...emojiFinding, reason: 'manual.selection.v1' }],
+    decisions: { 'emoji-label': 'redact' }, view: 'before',
+  }))
+  assert.match(manualMarkHtml, /mark-manual[^>]*>/)
 
   const disabledBatchHtml = renderToString(createElement(ReviewBatchAction, {
     ready: false, plan: allPendingPlan, onApply: () => {},

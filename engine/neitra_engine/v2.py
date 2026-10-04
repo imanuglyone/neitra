@@ -20,7 +20,7 @@ from typing import Any
 import uuid
 import zipfile
 
-from .core import _findings as detect_findings
+from .core import _findings as detect_findings, EngineError
 from .docx_minimal import (
     DocxInspection,
     DocxInspectionError,
@@ -505,6 +505,8 @@ def _reject_conflicting_duplicate_decisions(
 ) -> None:
     actions_by_value: dict[str, set[str]] = {}
     for finding in findings:
+        if finding.get('reason') == 'manual.selection.v1':
+            continue
         actions_by_value.setdefault(finding["value"], set()).add(choices[finding["id"]])
     if any(len(actions) > 1 for actions in actions_by_value.values()):
         _fail("VERIFY_FAILED", "Одинаковые значения получили разные решения; экспорт заблокирован.")
@@ -611,12 +613,11 @@ def _write_verified_txt(
 
 
 def _export(request: dict[str, Any]) -> dict[str, Any]:
+    from .manual import export_fields, manual_findings
     fields = {"v", "op", "source_name", "source_bytes_b64",
               "source_sha256", "manifest_digest", "output_dir",
               "output_profile", "decisions"}
-    if not isinstance(request, dict) or set(request) not in (
-        fields, fields | {"replacement_mode"},
-    ):
+    if not export_fields(request, fields):
         _fail("INVALID_REQUEST", "Некорректные поля запроса.")
     replacement_mode = request.get("replacement_mode", MASK_MODE)
     if not valid_replacement_mode(replacement_mode):
@@ -637,6 +638,30 @@ def _export(request: dict[str, Any]) -> dict[str, Any]:
         _fail("MANIFEST_CHANGED", "Состав файла изменился после анализа.")
     if not inspection.eligible_for_text_export or codes or inspection.text is None:
         _fail("INCOMPLETE_COVERAGE", "Некоторые части документа не проверены.")
+    by_span = {s['id']: s for s in spans}
+    automatic = [dict(f, surface_id=by_span[f['span_ids'][0]]['logical_text_id'],
+        local_start=by_span[f['span_ids'][0]]['start'], local_end=by_span[f['span_ids'][0]]['end'])
+        for f in findings]
+    manual = manual_findings(request.get('manual_redactions', []), texts, automatic)
+    parts = {f"text-{s['id']}": s['structural_path'].lstrip('/')
+             for s in manifest['nodes'] if s['kind'] == 'zip_entry'}
+    for finding in manual:
+        text_id = finding['surface_id']
+        part = next((p for p in inspection.text_parts if p.path == parts.get(text_id)), None)
+        if part is None:
+            _fail('INVALID_MANUAL_RANGE', 'Выделение не совпадает с частью документа.')
+        try:
+            origins = part.map_span(finding['local_start'], finding['local_end'])
+        except DocxInspectionError:
+            _fail('INVALID_MANUAL_RANGE', 'Выделение включает неподдерживаемый разрыв текста.')
+        sid = f"span-{len(spans)}"
+        entry = next(t for t in texts if t['id'] == text_id)
+        spans.append(dict(id=sid, surface_id=entry['surface_id'], channel='native_text',
+            logical_text_id=text_id, start=finding['local_start'], end=finding['local_end'],
+            source_ranges=[dict(node_path=f"/{s.part}:#w:t[{s.node_index}]",start=s.node_start,end=s.node_end) for s in origins],
+            location=dict(type='docx_xml',part='/'+part.path,node_indices=[s.node_index for s in origins]),
+            normalization_version='identity.v1'))
+        findings.append({k: finding[k] for k in ('id','category','value','context','confidence','origin','reason')} | {'span_ids':[sid]})
     choices = _decisions(request["decisions"])
     if set(choices) != {finding["id"] for finding in findings}:
         _fail("INVALID_DECISIONS", "Требуются решения для всех находок.")
@@ -682,7 +707,7 @@ def handle_v2(request: Any) -> dict[str, Any]:
         if operation == "export":
             return _export(request)
         _fail("UNKNOWN_OPERATION", "Операция не поддерживается.")
-    except V2Error as exc:
+    except (V2Error, EngineError) as exc:
         return {"v": V, "ok": False, "error": {"code": exc.code, "message": exc.message}}
     except Exception:
         return {"v": V, "ok": False, "error": {

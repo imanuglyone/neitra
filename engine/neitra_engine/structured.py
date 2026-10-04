@@ -585,11 +585,10 @@ def _independent_expected_signature(
 
 
 def _export(request):
+    from .manual import export_fields, manual_findings
     fields = {'v', 'op', 'source_name', 'source_bytes_b64', 'source_sha256',
               'profile', 'manifest_digest', 'decisions', 'output_dir'}
-    if not isinstance(request, dict) or set(request) not in (
-        fields, fields | {'replacement_mode'},
-    ):
+    if not export_fields(request, fields):
         _fail('INVALID_REQUEST', 'Неверный состав полей запроса.')
     replacement_mode = request.get('replacement_mode', MASK_MODE)
     if not valid_replacement_mode(replacement_mode):
@@ -607,10 +606,13 @@ def _export(request):
     manifest = _digest(surfaces)
     if manifest != request['manifest_digest']:
         _fail('MANIFEST_CHANGED', 'Состав файла изменился после анализа.')
+    automatic_ids = {f['id'] for f in findings}
+    findings += manual_findings(request.get('manual_redactions', []), surfaces, findings)
     choices = _validate_decisions(request['decisions'], findings)
-    selected = {finding['value'] for finding in findings if choices[finding['id']] == 'redact'}
+    selected = {finding['value'] for finding in findings if choices[finding['id']] == 'redact'
+                and finding.get('reason') != 'manual.selection.v1'}
     if any(finding['value'] in selected and choices[finding['id']] != 'redact'
-           for finding in findings):
+           for finding in findings if finding.get('reason') != 'manual.selection.v1'):
         _fail('CONFLICTING_DECISIONS', 'Одинаковым значениям нужны одинаковые решения.')
     expected = _independent_expected_signature(raw, extension, surfaces, findings,
                                                choices, signature(), replacement_mode)
@@ -650,7 +652,7 @@ def _export(request):
         output_hints = _semantic_hints(reopened, extension, checked, reopened_signature())
         residual_findings = sum(len(_structured_findings(surface['text'], output_digest,
                                 output_hints.get(surface['location'], ''))) for surface in checked)
-        if residual_findings != sum(action == 'keep' for action in choices.values()):
+        if residual_findings != sum(choices[fid] == 'keep' for fid in automatic_ids):
             _fail('VERIFY_FAILED', 'Повторный поиск не совпал с принятыми решениями.')
         for _ in range(4):
             candidate = directory / f'neitra-{uuid.uuid4().hex}{extension}'

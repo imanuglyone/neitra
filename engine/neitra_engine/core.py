@@ -181,7 +181,7 @@ def _new_text(
 ) -> str:
     pieces: list[str] = []
     offset = 0
-    for finding in findings:
+    for finding in sorted(findings, key=lambda item: item['start']):
         start, end = finding["start"], finding["end"]
         pieces.append(text[offset:start])
         if choices[finding["id"]] == "redact":
@@ -226,7 +226,7 @@ def _independent_expected_text(
 
     characters = list(text)
     previous_start = len(text)
-    for finding in reversed(findings):
+    for finding in sorted(findings, key=lambda item: item['start'], reverse=True):
         start, end = finding["start"], finding["end"]
         if (type(start) is not int or type(end) is not int or
                 not (0 <= start < end <= previous_start) or
@@ -305,10 +305,9 @@ def _verified_new_file(
 
 
 def _export(request: dict[str, Any]) -> dict[str, Any]:
+    from .manual import export_fields, manual_findings
     fields = {"v", "op", "path", "source_sha256", "output_dir", "decisions"}
-    if not isinstance(request, dict) or set(request) not in (
-        fields, fields | {"replacement_mode"},
-    ):
+    if not export_fields(request, fields):
         _fail("INVALID_REQUEST", "Неверный состав полей запроса.")
     replacement_mode = request.get("replacement_mode", MASK_MODE)
     if not valid_replacement_mode(replacement_mode):
@@ -323,6 +322,9 @@ def _export(request: dict[str, Any]) -> dict[str, Any]:
     if sha256 != request["source_sha256"]:
         _fail("SOURCE_CHANGED", "Исходный файл изменился после анализа.")
     findings = _findings(text, sha256)
+    automatic = [dict(f, surface_id='txt:body', local_start=f['start'], local_end=f['end']) for f in findings]
+    findings += manual_findings(request.get('manual_redactions', []),
+        [{'id': 'txt:body', 'text': text, 'location': 'Текст документа'}], automatic)
     choices = _validate_decisions(request["decisions"], findings)
     if not target_dir.is_dir():
         _fail("INVALID_OUTPUT_DIR", "Папка результата недоступна.")
@@ -331,7 +333,8 @@ def _export(request: dict[str, Any]) -> dict[str, Any]:
     replacement_text = _new_text(text, findings, choices, replacement_texts)
     expected_text = _independent_expected_text(text, findings, choices, replacement_mode)
     replacement = replacement_text.encode("utf-8")
-    selected_values = {f["value"] for f in findings if choices[f["id"]] == "redact"}
+    selected_values = {f["value"] for f in findings if choices[f["id"]] == "redact"
+                       and f.get('reason') != 'manual.selection.v1'}
     target, digest, residual_count = _verified_new_file(
         target_dir, replacement, selected_values, expected_text,
     )
@@ -350,7 +353,7 @@ def handle(request: Any) -> dict[str, Any]:
     try:
         if not isinstance(request, dict) or set(request) - {
             "v", "op", "path", "source_sha256", "output_dir", "decisions",
-            "replacement_mode",
+              "replacement_mode", "manual_redactions",
         }:
             _fail("INVALID_REQUEST", "Неверный запрос.")
         if type(request.get("v")) is not int or request["v"] != 1:

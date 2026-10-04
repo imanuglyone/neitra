@@ -18,7 +18,7 @@ def request(executable: Path, payload: dict) -> dict:
     encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     frame = struct.pack(">I", len(encoded)) + encoded
     completed = subprocess.run(
-        [str(executable)], input=frame, capture_output=True, timeout=30, check=True
+        [str(executable)], input=frame, capture_output=True, timeout=180 if payload.get('v') == 4 else 30, check=True
     )
     data = completed.stdout
     if len(data) < 4:
@@ -365,6 +365,8 @@ def main() -> None:
                     or any(value in actual for value in source_values)
                     or saved["output"]["source_sha256"] != analyzed["document"]["sha256"]):
                 raise AssertionError(f"Structured labels, source values, or source hash did not match for {source_name}")
+        from binary_smoke import run as binary_smoke
+        binary_smoke(executable, folder, request)
     print("Frozen Windows sidecar: TXT, DOCX, XML, CSV, JSON and blocked DOCX trap passed")
 
 

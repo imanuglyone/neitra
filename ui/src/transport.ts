@@ -28,11 +28,24 @@ export const confirmDocxLoss = async (
   return invoke<boolean>('confirm_docx_loss', { sourcePath, sourceSha256, manifestDigest })
 }
 
+export const confirmBinaryLoss = async (
+  sourcePath: string,
+  sourceSha256: string,
+  manifestDigest: string,
+  profile: string,
+): Promise<boolean> => {
+  if (!desktop) return false
+  return invoke<boolean>('confirm_binary_loss', { sourcePath, sourceSha256, manifestDigest, profile })
+}
+
 export const readPreview = async (path: string): Promise<{ text: string; sha256: string }> =>
   invoke<{ text: string; sha256: string }>('read_preview', { path })
 
 export const readVerifiedOutput = async (path: string): Promise<{ text: string; sha256: string }> =>
   invoke<{ text: string; sha256: string }>('read_verified_output', { path })
+
+export const readVerifiedBinaryOutput = async (path: string): Promise<{ sha256: string; size: number }> =>
+  invoke<{ sha256: string; size: number }>('read_verified_binary_output', { path })
 
 export const engineRequest = async (request: Record<string, unknown>): Promise<EngineResponse> =>
   invoke<EngineResponse>('engine_request', { request })

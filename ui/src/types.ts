@@ -159,6 +159,21 @@ export interface AnalyzeStructured {
   manifest_digest: string
 }
 
+export interface AnalyzeV4 {
+  v: 4
+  ok: true
+  document: {
+    sha256: string; size: number; profile: string; coverage: 'complete' | 'incomplete'
+    export_allowed: boolean; block_codes: string[]
+  }
+  preview: string
+  findings: StructuredFinding[]
+  surfaces: { id: string; location: string; text: string }[]
+  manifest_digest: string
+  declared_losses: string[]
+  warnings: string[]
+}
+
 export interface ExportStructured {
   v: 3
   ok: true
@@ -169,13 +184,29 @@ export interface ExportStructured {
   }
 }
 
+export interface ExportV4 {
+  v: 4
+  ok: true
+  output: {
+    path: string; sha256: string; profile: string; verified: true; reopened: true
+    source_sha256: string; manifest_digest: string; redacted: number; kept: number
+    residual_findings: number; declared_losses: string[]
+  }
+}
+
+export interface ManualRedaction {
+  surface_id: string
+  start: number
+  end: number
+}
+
 export interface EngineFailure {
-  v: 1 | 2 | 3
+  v: 1 | 2 | 3 | 4
   ok: false
   error: { code: string; message: string }
 }
 
-export type EngineResponse = AnalyzeResult | AnalyzeV2 | AnalyzeStructured | ExportResult | ExportV2 | ExportStructured | EngineFailure
+export type EngineResponse = AnalyzeResult | AnalyzeV2 | AnalyzeStructured | AnalyzeV4 | ExportResult | ExportV2 | ExportStructured | ExportV4 | EngineFailure
 
 export interface FileEntry {
   key: string
@@ -184,16 +215,18 @@ export interface FileEntry {
   size?: number
   source?: File
   status: 'queued' | 'analyzing' | 'ready' | 'unsupported' | 'error' | 'exporting' | 'exported'
-  result?: AnalyzeResult | AnalyzeV2 | AnalyzeStructured
+  result?: AnalyzeResult | AnalyzeV2 | AnalyzeStructured | AnalyzeV4
   displayFindings?: Finding[]
   blockedReason?: string
   decisions: Record<string, Decision>
+  manualRedactions?: ManualRedaction[]
   preview?: string
   previewError?: string
   error?: string
-  exportResult?: ExportResult | ExportV2 | ExportStructured
+  exportResult?: ExportResult | ExportV2 | ExportStructured | ExportV4
   verifiedPreview?: string
   verifiedPreviewError?: string
+  verifiedBinary?: { sha256: string; size: number }
 }
 
 export const categoryNames: Record<Category, string> = {

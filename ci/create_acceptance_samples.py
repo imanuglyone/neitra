@@ -22,6 +22,11 @@ def create(destination):
         package.writestr('word/styles.xml', f'<w:styles xmlns:w="{word}"/>')
         package.writestr('word/_rels/document.xml.rels', f'<Relationships xmlns="{rels}"><Relationship Id="rIdHeader" Type="{office}/header" Target="header1.xml"/><Relationship Id="rIdStyle" Type="{office}/styles" Target="styles.xml"/></Relationships>')
     (folder / 'README.txt').write_text('Invented acceptance samples. Expected findings: TXT 2; DOCX 3 (body/table/header); XML 3; CSV 1; JSON 1. Redact all, export, reopen the actual output, and verify KEEP and JSON number survive. DOCX output is TXT; styles are excluded after native consent. These samples do not measure real-world recall.', encoding='utf-8')
+    from binary_smoke import invented_binary_samples
+    for name, raw in invented_binary_samples():
+        (folder / name).write_bytes(raw)
+    with (folder / 'README.txt').open('a', encoding='utf-8') as readme:
+        readme.write('\n0.2: PDF → image-only PDF; XLSX → XLSX; PNG/JPEG → PNG. Select PRIVATE_TOKEN manually, redact all automatic findings, export both modes, check native loss consent and actual reopened output. OCR needs visual review; this sample is not a general recall benchmark.')
 
 
 if __name__ == '__main__':

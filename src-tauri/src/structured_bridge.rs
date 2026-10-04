@@ -179,22 +179,30 @@ fn expected_finding_id(
 }
 
 pub(crate) fn validate_analyze_response(
+    response: &Value, source_sha256: &str, source_size: usize, expected_profile: &str,
+) -> Option<AnalyzedStructured> {
+    validate_analyze_response_version(response, source_sha256, source_size, expected_profile, 3)
+}
+
+pub(crate) fn validate_analyze_response_version(
     response: &Value,
     source_sha256: &str,
     source_size: usize,
     expected_profile: &str,
+    version: u64,
 ) -> Option<AnalyzedStructured> {
+    let binary = version == 4;
     if !is_hex_sha256(source_sha256)
-        || source_size as u64 > MAX_SOURCE_BYTES
-        || !matches!(expected_profile, "xml.infoset.v1" | "csv.cells.v1" | "json.tree.v1")
+        || source_size as u64 > if binary { 10 * 1024 * 1024 } else { MAX_SOURCE_BYTES }
+        || if binary { !matches!(expected_profile, "xlsx.cells.v1" | "pdf.raster-pages.v1" | "image.ocr.v1") } else { !matches!(expected_profile, "xml.infoset.v1" | "csv.cells.v1" | "json.tree.v1") }
     {
         return None;
     }
     let fields = response.as_object()?;
     if !exact_keys(
         fields,
-        &["v", "ok", "document", "preview", "findings", "surfaces", "manifest_digest"],
-    ) || fields.get("v") != Some(&json!(3))
+        if binary { &["v", "ok", "document", "preview", "findings", "surfaces", "manifest_digest", "declared_losses", "warnings"] } else { &["v", "ok", "document", "preview", "findings", "surfaces", "manifest_digest"] },
+    ) || fields.get("v") != Some(&json!(version))
         || fields.get("ok") != Some(&Value::Bool(true))
     {
         return None;
@@ -202,12 +210,15 @@ pub(crate) fn validate_analyze_response(
     let document = fields.get("document")?.as_object()?;
     if !exact_keys(
         document,
-        &["sha256", "size", "profile", "coverage", "export_allowed"],
+        if binary { &["sha256", "size", "profile", "coverage", "export_allowed", "block_codes"] } else { &["sha256", "size", "profile", "coverage", "export_allowed"] },
     ) || document.get("sha256")?.as_str()? != source_sha256
         || document.get("size")?.as_u64()? != source_size as u64
         || document.get("profile")?.as_str()? != expected_profile
-        || document.get("coverage")?.as_str()? != "complete"
-        || document.get("export_allowed")?.as_bool()? != true
+        || if binary {
+            let blocked = !document.get("block_codes")?.as_array()?.is_empty();
+            document.get("coverage")?.as_str()? != if blocked { "incomplete" } else { "complete" }
+                || document.get("export_allowed")?.as_bool()? == blocked
+        } else { document.get("coverage")?.as_str()? != "complete" || !document.get("export_allowed")?.as_bool()? }
     {
         return None;
     }
@@ -234,9 +245,9 @@ pub(crate) fn validate_analyze_response(
         let location = surface.get("location")?.as_str()?;
         let text = surface.get("text")?.as_str()?;
         if id.is_empty()
-            || id.len() > 64
+            || id.len() > if binary { 128 } else { 64 }
             || location.is_empty()
-            || !valid_location(location, expected_profile)
+            || if binary { location.len() > 1024 || location.contains('\0') } else { !valid_location(location, expected_profile) }
             || text.contains('\0')
             || !ids.insert(id.to_owned())
         {

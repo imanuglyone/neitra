@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "neitra-engine"
-version = "0.1.0"
-description = "Local document de-identification engine, TXT profile v1"
+version = "0.2.0"
+description = "Local document de-identification engine with bounded offline profiles"
 requires-python = ">=3.12"
 
 [project.scripts]
@@ -16,3 +16,4 @@ where = ["."]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+

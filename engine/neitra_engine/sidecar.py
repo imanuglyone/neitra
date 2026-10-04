@@ -10,6 +10,7 @@ from typing import Any
 from .core import handle
 from .v2 import handle_v2
 from .structured import handle_structured
+from .binary import handle_binary
 
 MAX_REQUEST_FRAME = 16 * 1024 * 1024
 MAX_RESPONSE_FRAME = 8 * 1024 * 1024
@@ -39,6 +40,8 @@ def _error(code: str, version: int = 1) -> dict[str, Any]:
 
 
 def dispatch(request: Any) -> dict[str, Any]:
+    if isinstance(request, dict) and type(request.get("v")) is int and request["v"] == 4:
+        return handle_binary(request)
     if isinstance(request, dict) and type(request.get("v")) is int and request["v"] == 3:
         return handle_structured(request)
     if isinstance(request, dict) and type(request.get("v")) is int and request["v"] == 2:
