@@ -9,3 +9,16 @@ target/
 *.spec
 *.log
 *.tmp
+*.tsbuildinfo
+.test-tmp/
+.local/
+private-evaluation/
+engine/runtime/
+
+# Build outputs staged locally
+src-tauri/binaries/_internal/
+src-tauri/binaries/*.exe
+src-tauri/gen/
+release/*.exe
+engine/tests/tmp*/
+engine/tests/neitra-ocr-*/

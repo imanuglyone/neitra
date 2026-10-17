@@ -1,0 +1,1 @@
+Invented acceptance samples. Expected findings: TXT 2; DOCX 3 (body/table/header); XML 3; CSV 1; JSON 1. Redact all, export, reopen the actual output, and verify KEEP and JSON number survive. DOCX output is TXT; styles are excluded after native consent. These samples do not measure real-world recall.

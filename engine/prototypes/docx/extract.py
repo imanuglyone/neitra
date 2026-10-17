@@ -239,3 +239,4 @@ def baseline_findings(
         result.append({**finding, "origin": "docx.body.text",
                        "source_ranges": [vars(item) for item in origins]})
     return result
+

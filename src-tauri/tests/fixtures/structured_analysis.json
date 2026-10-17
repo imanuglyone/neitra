@@ -1,0 +1,80 @@
+{
+  "document": {
+    "coverage": "complete",
+    "export_allowed": true,
+    "profile": "json.tree.v1",
+    "sha256": "1cde94aedd99393db4737d81aabfcce2cb3b8b4ab786959a28b44101e60803c8",
+    "size": 93
+  },
+  "findings": [
+    {
+      "category": "email",
+      "confidence": "possible",
+      "context": "fixture@example.test",
+      "end": 42,
+      "id": "cf2e54f8e9729d43415068b6",
+      "local_end": 20,
+      "local_start": 0,
+      "origin": "visible_text",
+      "reason": "email.syntax.v1",
+      "start": 22,
+      "surface_id": "s4",
+      "value": "fixture@example.test"
+    },
+    {
+      "category": "phone",
+      "confidence": "possible",
+      "context": "79991234567",
+      "end": 54,
+      "id": "c0b4e55e732ddaf942b35557",
+      "local_end": 11,
+      "local_start": 0,
+      "origin": "visible_text",
+      "reason": "ru.phone.hint.v1",
+      "start": 43,
+      "surface_id": "s5",
+      "value": "79991234567"
+    }
+  ],
+  "manifest_digest": "aec4dea5478887799be91e7a8889be6016d3d52dbb78447348eb600c8a92e013",
+  "ok": true,
+  "preview": "Фамилия\nphone\nemail\nn\nfixture@example.test\n79991234567\nИванов",
+  "surfaces": [
+    {
+      "id": "s0",
+      "location": "/json/k0",
+      "text": "Фамилия"
+    },
+    {
+      "id": "s1",
+      "location": "/json/k1",
+      "text": "phone"
+    },
+    {
+      "id": "s2",
+      "location": "/json/k2",
+      "text": "email"
+    },
+    {
+      "id": "s3",
+      "location": "/json/k3",
+      "text": "n"
+    },
+    {
+      "id": "s4",
+      "location": "/json/v2",
+      "text": "fixture@example.test"
+    },
+    {
+      "id": "s5",
+      "location": "/json/v1",
+      "text": "79991234567"
+    },
+    {
+      "id": "s6",
+      "location": "/json/v0",
+      "text": "Иванов"
+    }
+  ],
+  "v": 3
+}

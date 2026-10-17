@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="320" viewBox="0 0 1200 320" role="img" aria-labelledby="title desc">
+  <title id="title">Нейтра — обезличивание документов</title>
+  <desc id="desc">Лавандовая обложка со знаком N. Локальная обработка, ручная проверка и сохранение результата.</desc>
+  <defs>
+    <linearGradient id="background" x2="1" y2="1"><stop stop-color="#f8f6ff"/><stop offset="1" stop-color="#e9e3fb"/></linearGradient>
+    <linearGradient id="tile" x2="1" y2="1"><stop stop-color="#4B3F99"/><stop offset="1" stop-color="#241B4E"/></linearGradient>
+    <linearGradient id="bar" x2="0" y2="1"><stop stop-color="#9B8FEA"/><stop offset="1" stop-color="#4B3F99"/></linearGradient>
+    <linearGradient id="diagonal" x2="1" y2="1"><stop stop-color="#9B8FEA" stop-opacity=".9"/><stop offset="1" stop-color="#9B8FEA" stop-opacity="0"/></linearGradient>
+    <radialGradient id="halo"><stop stop-color="#c7b6f7" stop-opacity=".65"/><stop offset="1" stop-color="#c7b6f7" stop-opacity="0"/></radialGradient>
+  </defs>
+  <rect x="1" y="1" width="1198" height="318" rx="28" fill="url(#background)" stroke="#dbd1f6"/>
+  <circle cx="1030" cy="110" r="220" fill="url(#halo)"/>
+  <circle cx="1095" cy="125" r="184" fill="none" stroke="#c6b7ee" stroke-opacity=".5"/>
+  <circle cx="1095" cy="125" r="138" fill="none" stroke="#c6b7ee" stroke-opacity=".5"/>
+  <g transform="translate(42 46) scale(.8) translate(-200 0)">
+    <circle cx="340" cy="140" r="140" fill="#7F77DD" fill-opacity=".08"/>
+    <circle cx="340" cy="140" r="115" fill="#7F77DD" fill-opacity=".12"/>
+    <rect x="240" y="40" width="200" height="200" rx="40" fill="url(#tile)"/>
+    <rect x="305" y="95" width="16" height="90" rx="8" fill="url(#bar)"/>
+    <rect x="365" y="95" width="16" height="90" rx="8" fill="url(#bar)"/>
+    <path d="m313 105 60 70" fill="none" stroke="url(#diagonal)" stroke-width="16" stroke-linecap="round"/>
+  </g>
+  <g font-family="Segoe UI, Arial, sans-serif">
+    <text x="308" y="118" font-size="19" letter-spacing="5" font-weight="600" fill="#726197">NEITRA</text>
+    <text x="305" y="180" font-size="52" font-weight="700" fill="#29213f">Обезличивание документов</text>
+    <text x="308" y="224" font-size="22" fill="#66567f">Локальная обработка. Ваши решения. Проверенный результат.</text>
+  </g>
+</svg>

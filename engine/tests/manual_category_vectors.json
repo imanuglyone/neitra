@@ -1,0 +1,98 @@
+[
+ {
+  "text": "Паспорт: серия 2523 № 251040",
+  "start": 16,
+  "end": 20,
+  "category": "passport"
+ },
+ {
+  "text": "Телефон: (83955) 970-479",
+  "start": 18,
+  "end": 24,
+  "category": "phone"
+ },
+ {
+  "text": "ИНН 772012345678",
+  "start": 4,
+  "end": 16,
+  "category": "inn"
+ },
+ {
+  "text": "Дата рождения 15.05.1985",
+  "start": 14,
+  "end": 24,
+  "category": "birthdate"
+ },
+ {
+  "text": "Адрес: г. Тула, ул. Ленина",
+  "start": 7,
+  "end": 26,
+  "category": "address"
+ },
+ {
+  "text": "р/с 40702810400000012345",
+  "start": 4,
+  "end": 24,
+  "category": "account"
+ },
+ {
+  "text": "Почта: a.b@mail.ru",
+  "start": 7,
+  "end": 18,
+  "category": "email"
+ },
+ {
+  "text": "Кем выдан: ГУ МВД России",
+  "start": 11,
+  "end": 24,
+  "category": "document"
+ },
+ {
+  "text": "Подпись Попов Д.Д.",
+  "start": 8,
+  "end": 18,
+  "category": "person"
+ },
+ {
+  "text": "Попов Данил Денисович",
+  "start": 0,
+  "end": 21,
+  "category": "person"
+ },
+ {
+  "text": "Номер 89161234567 в списке",
+  "start": 6,
+  "end": 17,
+  "category": "phone"
+ },
+ {
+  "text": "Номер 772012345678 в списке",
+  "start": 6,
+  "end": 18,
+  "category": "inn"
+ },
+ {
+  "text": "что-то произвольное",
+  "start": 0,
+  "end": 5,
+  "category": "document"
+ },
+ {
+  "text": "ИНН клиента и телефон 8 (916) 123-45-67",
+  "start": 22,
+  "end": 39,
+  "category": "phone"
+ },
+ {
+  "text": "Сайт: example.ru/profile",
+  "start": 6,
+  "end": 24,
+  "category": "url"
+ },
+ {
+  "text": "IP-адрес 192.168.1.15",
+  "start": 9,
+  "end": 21,
+  "category": "ip"
+ }
+]

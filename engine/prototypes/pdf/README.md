@@ -63,3 +63,4 @@ portfolio, вложенные PDF, шифрование, подписи, все 
 [признаки невидимого текста](https://pymupdf.readthedocs.io/en/latest/functions.html),
 [pypdf reader](https://pypdf.readthedocs.io/en/latest/modules/PdfReader.html),
 [условия лицензирования Artifex](https://artifex.com/licensing).
+

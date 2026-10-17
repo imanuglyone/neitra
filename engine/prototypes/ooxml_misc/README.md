@@ -34,3 +34,4 @@ Try **single-sheet XLSX → new CSV** only for an explicit, very narrow profile:
 - [Microsoft Open XML SDK spreadsheet overview](https://learn.microsoft.com/en-us/office/open-xml/spreadsheet/overview) and [hidden worksheets](https://learn.microsoft.com/en-us/office/open-xml/spreadsheet/how-to-retrieve-a-list-of-the-hidden-worksheets-in-a-spreadsheet) describe workbook sheets and hidden states.
 - [Microsoft PresentationML structure](https://learn.microsoft.com/en-us/office/open-xml/presentation/structure-of-a-presentationml-document) and [notes slides](https://learn.microsoft.com/en-us/office/open-xml/presentation/working-with-notes-slides) describe non-slide surfaces.
 - [Python `zipfile`](https://docs.python.org/3/library/zipfile.html) documents ZIP parsing limits; the quotas, blocker model, and CSV candidate are our design choices requiring further experiments.
+

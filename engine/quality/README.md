@@ -34,3 +34,4 @@ by category, profile and channel. The output is marked `synthetic_only` and has
 no inferential intervals. A future real assessment needs authorized documents,
 independent annotation, group-separated train/dev/closed test, and intervals
 clustered by source/template family; it must not tune on the closed test.
+

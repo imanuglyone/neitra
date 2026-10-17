@@ -343,3 +343,4 @@ if __name__ == "__main__":
     if len(sys.argv) != 2:
         raise SystemExit("usage: python inventory.py FILE.docx")
     print(json.dumps(inventory(sys.argv[1]), ensure_ascii=False, sort_keys=True))
+

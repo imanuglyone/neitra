@@ -1,0 +1,335 @@
+{
+  "document": {
+    "block_codes": [],
+    "coverage": "complete",
+    "export_allowed": true,
+    "manifest_digest": "0098003c26c8fada437357c82b0d52e72f0d7ed8f1868a5ec4cc4006fc6a0116",
+    "profile": "docx.word-text-to-txt.v2",
+    "sha256": "39603f0c71a76e82e35e646bfbcf366614f7da89ddd8ad03be1cc307a57b219d",
+    "size": 1601
+  },
+  "findings": [
+    {
+      "category": "email",
+      "confidence": "possible",
+      "context": "body@example.test\ntable@example.test",
+      "id": "38fabd3c106aebfdced18947",
+      "origin": "rules.v1",
+      "reason": "email.syntax.v1",
+      "span_ids": [
+        "span-0"
+      ],
+      "value": "body@example.test"
+    },
+    {
+      "category": "email",
+      "confidence": "possible",
+      "context": "body@example.test\ntable@example.test",
+      "id": "1dccb23ea87a7e3a414c25ce",
+      "origin": "rules.v1",
+      "reason": "email.syntax.v1",
+      "span_ids": [
+        "span-1"
+      ],
+      "value": "table@example.test"
+    },
+    {
+      "category": "email",
+      "confidence": "possible",
+      "context": "header@example.test",
+      "id": "abb88fa10c1ff3da1ae0c468",
+      "origin": "rules.v1",
+      "reason": "email.syntax.v1",
+      "span_ids": [
+        "span-2"
+      ],
+      "value": "header@example.test"
+    }
+  ],
+  "manifest": {
+    "nodes": [
+      {
+        "block_code": null,
+        "coverage": "inspected",
+        "declared_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "detected_type": "opc.docx",
+        "extractor": "docx.inventory-gate.v1",
+        "id": "root",
+        "kind": "container",
+        "links": [],
+        "ordinal": 0,
+        "parent_id": null,
+        "sha256": "39603f0c71a76e82e35e646bfbcf366614f7da89ddd8ad03be1cc307a57b219d",
+        "size": 1601,
+        "structural_path": "/",
+        "visibility": "unknown"
+      },
+      {
+        "block_code": null,
+        "coverage": "excluded_by_policy",
+        "declared_type": "text",
+        "detected_type": "unicode_text",
+        "extractor": "generic-output-name.v1",
+        "id": "source-name",
+        "kind": "filename",
+        "links": [],
+        "ordinal": 0,
+        "parent_id": "root",
+        "sha256": null,
+        "size": 11,
+        "structural_path": "/source-filename",
+        "visibility": "metadata"
+      },
+      {
+        "block_code": null,
+        "coverage": "inspected",
+        "declared_type": null,
+        "detected_type": "docx.content_types",
+        "extractor": "docx.inventory-gate.v1",
+        "id": "zip-0",
+        "kind": "zip_entry",
+        "links": [],
+        "ordinal": 0,
+        "parent_id": "root",
+        "sha256": "c218377705c0456cb47e976cb0f8a18c93730d28427f5e2611afa5ae67285f81",
+        "size": 629,
+        "structural_path": "/[Content_Types].xml",
+        "visibility": "metadata"
+      },
+      {
+        "block_code": null,
+        "coverage": "inspected",
+        "declared_type": null,
+        "detected_type": "docx.relationships",
+        "extractor": "docx.inventory-gate.v1",
+        "id": "zip-1",
+        "kind": "zip_entry",
+        "links": [],
+        "ordinal": 0,
+        "parent_id": "root",
+        "sha256": "22c01d12e912dc45bdf191c382dd5b80cdeca1a9e95af86a477798a9f7e541e9",
+        "size": 242,
+        "structural_path": "/_rels/.rels",
+        "visibility": "metadata"
+      },
+      {
+        "block_code": null,
+        "coverage": "inspected",
+        "declared_type": null,
+        "detected_type": "docx.body",
+        "extractor": "docx.inventory-gate.v1",
+        "id": "zip-2",
+        "kind": "zip_entry",
+        "links": [],
+        "ordinal": 0,
+        "parent_id": "root",
+        "sha256": "823125c5f7ccfc6c16ef66a2fdc30f0aaa52d3a36491b66d435f513818142b48",
+        "size": 408,
+        "structural_path": "/word/document.xml",
+        "visibility": "visible"
+      },
+      {
+        "block_code": null,
+        "coverage": "inspected",
+        "declared_type": null,
+        "detected_type": "docx.header",
+        "extractor": "docx.inventory-gate.v1",
+        "id": "zip-3",
+        "kind": "zip_entry",
+        "links": [],
+        "ordinal": 0,
+        "parent_id": "root",
+        "sha256": "2d91c9af3783f62ad97127b864fa5283ed876128f2f4032823cbfb0620c128e1",
+        "size": 138,
+        "structural_path": "/word/header1.xml",
+        "visibility": "visible"
+      },
+      {
+        "block_code": null,
+        "coverage": "excluded_by_policy",
+        "declared_type": null,
+        "detected_type": "docx.ancillary_xml",
+        "extractor": "docx.inventory-gate.v1",
+        "id": "zip-4",
+        "kind": "zip_entry",
+        "links": [],
+        "ordinal": 0,
+        "parent_id": "root",
+        "sha256": "fd627595787048e0f85f30cf6647041bfdc13487b47ea052e633a1f89857e3ae",
+        "size": 82,
+        "structural_path": "/word/styles.xml",
+        "visibility": "metadata"
+      },
+      {
+        "block_code": null,
+        "coverage": "inspected",
+        "declared_type": null,
+        "detected_type": "docx.relationships",
+        "extractor": "docx.inventory-gate.v1",
+        "id": "zip-5",
+        "kind": "zip_entry",
+        "links": [],
+        "ordinal": 0,
+        "parent_id": "root",
+        "sha256": "28a16ee0486099f8f63a3f6aadd32f618e1ac7a57b5d28f27a04d8f65abd99f4",
+        "size": 364,
+        "structural_path": "/word/_rels/document.xml.rels",
+        "visibility": "metadata"
+      },
+      {
+        "block_code": null,
+        "coverage": "inspected",
+        "declared_type": "officeDocument",
+        "detected_type": "officeDocument",
+        "extractor": "docx.inventory-gate.v1",
+        "id": "rel-0",
+        "kind": "relationship",
+        "links": [
+          {
+            "external_target": null,
+            "status": "resolved",
+            "target_id": "zip-2"
+          }
+        ],
+        "ordinal": 0,
+        "parent_id": "zip-1",
+        "sha256": null,
+        "size": null,
+        "structural_path": "/_rels/.rels#relationship[0]",
+        "visibility": "metadata"
+      },
+      {
+        "block_code": null,
+        "coverage": "inspected",
+        "declared_type": "header",
+        "detected_type": "header",
+        "extractor": "docx.inventory-gate.v1",
+        "id": "rel-1",
+        "kind": "relationship",
+        "links": [
+          {
+            "external_target": null,
+            "status": "resolved",
+            "target_id": "zip-3"
+          }
+        ],
+        "ordinal": 1,
+        "parent_id": "zip-2",
+        "sha256": null,
+        "size": null,
+        "structural_path": "/word/document.xml#relationship[1]",
+        "visibility": "metadata"
+      },
+      {
+        "block_code": null,
+        "coverage": "inspected",
+        "declared_type": "styles",
+        "detected_type": "styles",
+        "extractor": "docx.inventory-gate.v1",
+        "id": "rel-2",
+        "kind": "relationship",
+        "links": [
+          {
+            "external_target": null,
+            "status": "resolved",
+            "target_id": "zip-4"
+          }
+        ],
+        "ordinal": 2,
+        "parent_id": "zip-2",
+        "sha256": null,
+        "size": null,
+        "structural_path": "/word/document.xml#relationship[2]",
+        "visibility": "metadata"
+      }
+    ],
+    "root_id": "root",
+    "schema": 1
+  },
+  "ok": true,
+  "spans": [
+    {
+      "channel": "native_text",
+      "end": 17,
+      "id": "span-0",
+      "location": {
+        "node_indices": [
+          0
+        ],
+        "part": "/word/document.xml",
+        "type": "docx_xml"
+      },
+      "logical_text_id": "text-zip-2",
+      "normalization_version": "identity.v1",
+      "source_ranges": [
+        {
+          "end": 17,
+          "node_path": "/word/document.xml:#w:t[0]",
+          "start": 0
+        }
+      ],
+      "start": 0,
+      "surface_id": "zip-2"
+    },
+    {
+      "channel": "native_text",
+      "end": 36,
+      "id": "span-1",
+      "location": {
+        "node_indices": [
+          1
+        ],
+        "part": "/word/document.xml",
+        "type": "docx_xml"
+      },
+      "logical_text_id": "text-zip-2",
+      "normalization_version": "identity.v1",
+      "source_ranges": [
+        {
+          "end": 18,
+          "node_path": "/word/document.xml:#w:t[1]",
+          "start": 0
+        }
+      ],
+      "start": 18,
+      "surface_id": "zip-2"
+    },
+    {
+      "channel": "native_text",
+      "end": 19,
+      "id": "span-2",
+      "location": {
+        "node_indices": [
+          0
+        ],
+        "part": "/word/header1.xml",
+        "type": "docx_xml"
+      },
+      "logical_text_id": "text-zip-3",
+      "normalization_version": "identity.v1",
+      "source_ranges": [
+        {
+          "end": 19,
+          "node_path": "/word/header1.xml:#w:t[0]",
+          "start": 0
+        }
+      ],
+      "start": 0,
+      "surface_id": "zip-3"
+    }
+  ],
+  "texts": [
+    {
+      "id": "text-zip-2",
+      "surface_id": "zip-2",
+      "text": "body@example.test\ntable@example.test"
+    },
+    {
+      "id": "text-zip-3",
+      "surface_id": "zip-3",
+      "text": "header@example.test"
+    }
+  ],
+  "uninspected": [],
+  "v": 2
+}

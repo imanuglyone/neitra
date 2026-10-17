@@ -9,8 +9,11 @@ from typing import Any
 
 from .core import handle
 from .v2 import handle_v2
+from .structured import handle_structured
+from .binary import handle_binary
 
-MAX_FRAME = 8 * 1024 * 1024
+MAX_REQUEST_FRAME = 16 * 1024 * 1024
+MAX_RESPONSE_FRAME = 8 * 1024 * 1024
 
 
 def _read_exact(n: int) -> bytes:
@@ -37,6 +40,10 @@ def _error(code: str, version: int = 1) -> dict[str, Any]:
 
 
 def dispatch(request: Any) -> dict[str, Any]:
+    if isinstance(request, dict) and type(request.get("v")) is int and request["v"] == 4:
+        return handle_binary(request)
+    if isinstance(request, dict) and type(request.get("v")) is int and request["v"] == 3:
+        return handle_structured(request)
     if isinstance(request, dict) and type(request.get("v")) is int and request["v"] == 2:
         return handle_v2(request)
     return handle(request)
@@ -45,7 +52,7 @@ def dispatch(request: Any) -> dict[str, Any]:
 def run_once() -> None:
     try:
         length = struct.unpack(">I", _read_exact(4))[0]
-        if length > MAX_FRAME:
+        if length > MAX_REQUEST_FRAME:
             response = _error("FRAME_TOO_LARGE")
         else:
             request = json.loads(_read_exact(length).decode("utf-8"), object_pairs_hook=_no_duplicates)
@@ -53,7 +60,7 @@ def run_once() -> None:
     except (ValueError, UnicodeDecodeError, json.JSONDecodeError, struct.error):
         response = _error("INVALID_FRAME")
     encoded = json.dumps(response, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
-    if len(encoded) > MAX_FRAME:
+    if len(encoded) > MAX_RESPONSE_FRAME:
         encoded = json.dumps(_error("RESPONSE_TOO_LARGE", response.get("v", 1)), ensure_ascii=False).encode("utf-8")
     sys.stdout.buffer.write(struct.pack(">I", len(encoded)) + encoded)
     sys.stdout.buffer.flush()

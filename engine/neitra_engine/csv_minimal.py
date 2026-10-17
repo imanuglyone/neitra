@@ -314,3 +314,4 @@ def verify_csv_bytes(source_raw: bytes, plan: CsvPlan, staged_bytes: bytes) -> C
     if any(edit.expected_text in cell.text for edit in plan.edits for cell in output.cells):
         raise CsvProfileError("RESIDUAL_SELECTED_VALUE")
     return CsvByteCheck(output.source_sha256, len(output.cells))
+

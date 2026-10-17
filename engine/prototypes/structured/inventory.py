@@ -508,3 +508,4 @@ def zip_inventory(raw: bytes) -> Inventory:
     except (zipfile.BadZipFile, RuntimeError, OSError, NotImplementedError) as exc:
         raise ProfileError("ZIP_UNREADABLE") from exc
     return Inventory("zip.inventory.v0", False, tuple(surfaces), tuple(sorted(blockers)))
+

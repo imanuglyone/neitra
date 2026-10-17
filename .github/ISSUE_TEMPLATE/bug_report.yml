@@ -1,0 +1,48 @@
+name: Ошибка в приложении
+description: Сообщить о сбое на вымышленных данных
+title: "[Ошибка] "
+body:
+  - type: markdown
+    attributes:
+      value: "Не прикладывайте реальные документы, персональные данные или таблицу соответствий. Уязвимости сообщайте приватно по SECURITY.md."
+  - type: input
+    id: version
+    attributes:
+      label: Версия Нейтры или commit
+      placeholder: Например, 0.1.3
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Windows и формат файла
+      placeholder: Windows 11 x64, DOCX
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Шаги воспроизведения
+      description: Используйте вымышленный пример. Укажите, что открыли и какие кнопки нажали.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Ожидаемый результат
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Фактический результат
+      description: Текст ошибки или очищенный от персональных данных снимок.
+    validations:
+      required: true
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Проверка данных
+      options:
+        - label: Я проверил, что сообщение и вложения не содержат реальных персональных данных.
+          required: true

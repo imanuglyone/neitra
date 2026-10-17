@@ -105,3 +105,4 @@ These tests cover quoted Unicode byte positions, suspicious dialects/encoding,
 formula cells, duplicate values/overlap, duplicate JSON keys, XML entities,
 HTML hidden/active/resource areas, EML attachments, ZIP traversal/aliases/
 decompression. They are not a format conformance suite or security audit.
+
